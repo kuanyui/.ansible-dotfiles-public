@@ -84,8 +84,9 @@ to every VM-acting subcommand, not `init`/`env`/`list`).
 **Targeting a VM by name.** Commands that take no argument of their own - `shell*`,
 `start`/`stop`/`reboot`/`delete`, `update`, `overwrite-dotfiles`, `gui`, `info`,
 `resize` - also accept a trailing VM name: `ivm stop foo`, `ivm info foo`, `ivm sh
-foo` (a shortcut for `--name`, tab-completed with each VM's bound dir shown in
-zsh). Omit it to resolve by the current directory. Commands that DO take an argument
+foo` (a shortcut for `--name`, tab-completed with each VM's state + bound dir shown in
+zsh; `start` offers only stopped VMs, `stop`/`reboot` only running ones). Omit it to
+resolve by the current directory. Commands that DO take an argument
 (`provision`, `push`, `mount`, `snapshot`, `expose`, `unexpose`, `script`) use `--name` only.
 `rename` is the exception: its target is an optional **leading** positional -
 `ivm rename <old> <new>` (the `incus rename` order), or `ivm rename <new>` resolved

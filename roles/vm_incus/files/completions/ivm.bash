@@ -86,11 +86,26 @@ _ivm() {
             COMPREPLY=( $(compgen -W "${managed_vm_names}" -- "$cur") )
             ;;
         shell|sh|shell-user|sh-user|shell-root|sh-root|start|stop|reboot|delete|overwrite-dotfiles|update|gui|info|resize)
-            # These take an optional trailing <vm> (a shortcut for --name) -> complete any VM
-            # name. bash can't show descriptions, so bound dirs show in `ivm list` / `ivm cd`.
+            # These take an optional trailing <vm> (a shortcut for --name) -> complete VM
+            # names. bash can't show descriptions, so state + bound dirs show in `ivm list`.
             # `resize` also offers its flags; `stop`/`reboot` the hard-kill `--force`.
+            # `start` / `stop` / `reboot` offer only the VMs ivm acts on - same incus STATE
+            # filter as the zsh `_ivm` (see the reasons there): `start` = STOPPED + FROZEN;
+            # `stop` / `reboot` = RUNNING, plus FROZEN / ERROR once `--force` is typed.
+            local actionable_incus_states="" word_after_subcommand
+            case "$sub" in
+                start) actionable_incus_states="STOPPED FROZEN" ;;
+                stop|reboot)
+                    actionable_incus_states="RUNNING"
+                    for word_after_subcommand in "${COMP_WORDS[@]:i+1:COMP_CWORD-i-1}"; do
+                        [[ "$word_after_subcommand" == --force ]] && actionable_incus_states="RUNNING FROZEN ERROR"
+                    done
+                    ;;
+            esac
             local vm_names_and_subcommand_flags
-            vm_names_and_subcommand_flags="$(incus list --format csv --columns n 2>/dev/null)"
+            vm_names_and_subcommand_flags="$(incus list --format csv --columns n,s 2>/dev/null \
+                | awk -F, -v actionable_incus_states=" ${actionable_incus_states} " \
+                    'actionable_incus_states == "  " || index(actionable_incus_states, " " $2 " ") { print $1 }')"
             [[ "$sub" == resize ]] && vm_names_and_subcommand_flags="--cpu --memory --disk ${vm_names_and_subcommand_flags}"
             [[ "$sub" == stop || "$sub" == reboot ]] && vm_names_and_subcommand_flags="--force ${vm_names_and_subcommand_flags}"
             COMPREPLY=( $(compgen -W "${vm_names_and_subcommand_flags}" -- "$cur") )

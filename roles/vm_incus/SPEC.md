@@ -164,12 +164,24 @@ HAND-MAINTAINED, NOT generated from the tables above. Any change to the
 subcommand set, an aspect, or an arg MUST update both completion files in the
 same change. (Their DATA may read the rendered JSON / templates dynamically, but
 the per-case DISPLAY wiring is manual.) VM-name completion (the `--name` value and
-the trailing `<vm>` on no-positional subcommands) MUST, in zsh, show a dir
-description for EVERY managed VM: the bound dir (`user.ivm_host_bound_dir`) when
-bound, else the labelled `(unbound; init dir <user.ivm_init_at_dir>)` fallback -
-a managed VM's dir column must never silently vanish. Only a hand-made instance
-(no ivm tags) completes as a bare name. `cd` offers only VMs with a REAL bound
-dir (`ivm cd` refuses the rest). bash lists names only.
+the trailing `<vm>` on no-positional subcommands) MUST, in zsh, show every VM's
+incus state (`RUNNING` / `STOPPED` / `FROZEN` / `ERROR`, the `incus list` STATE
+word; it and the VM name colored green / gray / yellow / red) and a dir for EVERY
+managed VM: the bound dir (`user.ivm_host_bound_dir`)
+when bound, else the labelled `(unbound; init dir <user.ivm_init_at_dir>)`
+fallback - a managed VM's dir column must never silently vanish. A hand-made
+instance (no ivm tags) shows its state only. Listed by state (RUNNING, FROZEN,
+ERROR, then STOPPED), then by name. `cd` offers only VMs with a REAL
+bound dir (`ivm cd` refuses the rest). bash lists names only.
+
+The trailing `<vm>` of these offers only the VMs the subcommand acts on (zsh AND
+bash, mirroring ivm's own state checks):
+
+| Subcommand | Offered states |
+|---|---|
+| `start` | `STOPPED`, `FROZEN` (`incus start` unfreezes; `ERROR` is refused) |
+| `stop` / `reboot` | `RUNNING`; after `--force` also `FROZEN`, `ERROR` |
+| every other | all |
 
 ## 3. Template schema
 

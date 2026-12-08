@@ -173,36 +173,45 @@ if os.path.isdir(scripts_root):
 PY
 }
 
-# REUSABLE: EVERY incus VM as a `_describe` line, for any VM-name completion that should
-# show where each VM lives (`--name`, and the trailing `<vm>` on the no-positional
-# subcommands `stop`/`info`/`sh`/...). Description precedence: the host-bound dir
-# (`user.ivm_host_bound_dir`); a managed VM WITHOUT one (unbound appliance / legacy
-# pre-tag VM) still gets a description - `(unbound; init dir <user.ivm_init_at_dir>)` -
-# so the dir column never silently vanishes for a managed VM; a hand-made instance (no
-# ivm tags) stays a bare name. python3 (an ivm dependency) parses the CSV because with
-# TWO dir columns the usual split-on-first-comma trick cannot survive a comma in a path.
-_ivm_vms_with_dir() {
-  incus list --format csv --columns n,config:user.ivm_host_bound_dir,config:user.ivm_init_at_dir 2>/dev/null \
+# REUSABLE: incus VMs as `name:<STATE>  <dir>` lines, for any VM-name completion that
+# should show whether each VM runs and where it lives (`--name`, and the trailing `<vm>` on
+# the no-positional subcommands `stop`/`info`/`sh`/...). <STATE> = the `incus list` STATE
+# column word (`RUNNING` / `STOPPED` / `FROZEN` / `ERROR`), padded so the dirs align. Dir
+# precedence: the host-bound dir (`user.ivm_host_bound_dir`); a managed VM WITHOUT one
+# (unbound appliance / legacy pre-tag VM) gets `(unbound; init dir <user.ivm_init_at_dir>)`
+# so its dir never silently vanishes; a hand-made instance (no ivm tags) shows the state
+# only. Args = the STATE words to keep (`start` passes `STOPPED FROZEN`); none = every VM.
+# Sorted by state - VMs with a live qemu process first (RUNNING, FROZEN, ERROR), STOPPED
+# last, any other state after - then by name. python3 (an ivm dependency) parses the CSV
+# because with TWO dir columns the usual split-on-first-comma trick cannot survive a comma
+# in a path.
+_ivm_vms_with_state_and_dir() {
+  incus list --format csv --columns n,s,config:user.ivm_host_bound_dir,config:user.ivm_init_at_dir 2>/dev/null \
     | python3 -c '
 import csv, sys
-for row in csv.reader(sys.stdin):
-    if len(row) < 3:
-        continue
-    vm_name, host_bound_dir, init_at_dir = row[0], row[1], row[2]
+INCUS_STATE_SORT_RANK = {"RUNNING": 0, "FROZEN": 1, "ERROR": 2, "STOPPED": 3}
+kept_incus_states = set(sys.argv[1:])
+vm_rows = [row[:4] for row in csv.reader(sys.stdin)
+           if len(row) >= 4 and (not kept_incus_states or row[1] in kept_incus_states)]
+vm_rows.sort(key=lambda row: (INCUS_STATE_SORT_RANK.get(row[1], len(INCUS_STATE_SORT_RANK)), row[0]))
+incus_state_width = max((len(row[1]) for row in vm_rows), default=0)
+for vm_name, incus_state, host_bound_dir, init_at_dir in vm_rows:
     if host_bound_dir:
-        print(f"{vm_name}:{host_bound_dir}")
+        vm_dir = host_bound_dir
     elif init_at_dir:
-        print(f"{vm_name}:(unbound; init dir {init_at_dir})")
+        vm_dir = f"(unbound; init dir {init_at_dir})"
     else:
-        print(vm_name)
-'
+        vm_dir = ""
+    print(f"{vm_name}:{incus_state.ljust(incus_state_width)}  {vm_dir}".rstrip())
+' "$@"
 }
 
 # Add VM-name completions from `name[:description]` lines, one match PER LINE. NOT
 # `_describe` on purpose: with the `list-grouped` style true (the default) it stacks
 # matches sharing one description onto a single line (`vm-a vm-b vm-c -- (unbound; init
 # dir ...)`) - confusing for VM names. `compadd -l -d` keeps a strict 1:1 name ->
-# display-line mapping (names padded so the `--` descriptions still align).
+# display-line mapping (names padded so the `--` descriptions still align). Lists the lines
+# in the GIVEN order (`_wanted -V` -> `compadd -o nosort`), so a caller's sort survives.
 # $1 = the completion-listing header, rest = the lines.
 _ivm_add_vms_ungrouped() {
   local _ivm_listing_header="$1" _ivm_line _ivm_vm_name
@@ -225,11 +234,24 @@ _ivm_add_vms_ungrouped() {
     fi
   done
   (( $#_ivm_match_names )) || return 1
-  _wanted vms _ivm_expl "$_ivm_listing_header" compadd -l -d _ivm_display_lines -a _ivm_match_names
+  # Color the VM name + `<STATE>` word of `_ivm_vms_with_state_and_dir` lines by state
+  # (RUNNING green, FROZEN yellow, ERROR red, STOPPED gray): complist `list-colors`
+  # `=(#b)pattern=color` entries match the DISPLAY string; the 1st code colors the
+  # unparenthesized parts, the next ones the `(...)` groups in order (name, state). A
+  # list-colors style set for one tag (`vms`) applies only to that tag's matches - see
+  # zshmodules(1) "Colored completion listings" + zshcompsys(1) `list-colors`. The context
+  # is ivm's `vms` tag only: more specific than a global `:completion:*` list-colors, so it
+  # wins here and nowhere else.
+  zstyle ':completion:*:*:ivm:*:vms' list-colors \
+    '=(#b)([^ ]##)* -- (RUNNING)*=0=32=32' \
+    '=(#b)([^ ]##)* -- (FROZEN)*=0=33=33' \
+    '=(#b)([^ ]##)* -- (ERROR)*=0=31=31' \
+    '=(#b)([^ ]##)* -- (STOPPED)*=0=90=90'
+  _wanted -V vms _ivm_expl "$_ivm_listing_header" compadd -l -d _ivm_display_lines -a _ivm_match_names
 }
 
 # REUSABLE: only the VMs `ivm cd` can jump to - those with a REAL `user.ivm_host_bound_dir`
-# - as `name:host_bound_dir` pairs. Deliberately NOT built on `_ivm_vms_with_dir`: its
+# - as `name:host_bound_dir` pairs. Deliberately NOT built on `_ivm_vms_with_state_and_dir`: its
 # `(unbound; ...)` fallback descriptions would sneak unbound VMs (which `ivm cd` refuses)
 # into the candidates. Single dir column, so `IFS=, read` (split on the FIRST comma only)
 # keeps a comma-containing path whole.
@@ -270,8 +292,8 @@ _arguments -C \
 case "$state" in
   subcmd) _describe 'ivm subcommand' _ivm_subcommands ;;
   vmname)
-    # `--name <vm>`: any incus VM, with its working dir shown on the right for managed ones.
-    _ivm_add_vms_ungrouped 'VM' ${(f)"$(_ivm_vms_with_dir)"} ;;
+    # `--name <vm>`: any incus VM, with its state + working dir shown on the right.
+    _ivm_add_vms_ungrouped 'VM' ${(f)"$(_ivm_vms_with_state_and_dir)"} ;;
   args)
     case "$words[1]" in
       init|env)
@@ -282,10 +304,11 @@ case "$state" in
       cd)
         # An ivm-managed VM by name; the description column is its working dir
         # (`<name>  -- <working dir>` - left name, right path).
-        _ivm_add_vms_ungrouped 'ivm-managed VM' ${(f)"$(_ivm_managed_vms)"} ;;
+        # `(o)`: sorted by name - `_ivm_add_vms_ungrouped` keeps the given order.
+        _ivm_add_vms_ungrouped 'ivm-managed VM' ${(of)"$(_ivm_managed_vms)"} ;;
       # The no-positional subcommands take an optional trailing `<vm>` (shortcut for --name);
-      # complete any incus VM with its working dir shown (managed ones). `resize` adds its
-      # flags; `stop`/`reboot` add the hard-kill `--force`.
+      # complete incus VMs with their state + working dir shown. `resize` adds its flags;
+      # `stop`/`reboot` add the hard-kill `--force`.
       shell|sh|shell-user|sh-user|shell-root|sh-root|start|stop|reboot|delete|overwrite-dotfiles|update|gui|info|resize)
         if [[ "$words[1]" == resize ]]; then
           local -a _ivm_resize_flags
@@ -303,7 +326,22 @@ case "$state" in
           )
           _describe -t flags 'flag' _ivm_force_flag
         fi
-        _ivm_add_vms_ungrouped 'VM' ${(f)"$(_ivm_vms_with_dir)"} ;;
+        # `start` / `stop` / `reboot` offer only the VMs ivm acts on (its `ensure_up` /
+        # `cmd_stop` state checks): `start` = STOPPED + FROZEN (`incus start` unfreezes a
+        # FROZEN VM; ERROR is refused); `stop` / `reboot` = RUNNING (`incus restart` fails
+        # on a stopped VM), plus FROZEN / ERROR once `--force` is typed (a qemu process to
+        # SIGKILL). Every other subcommand offers every VM.
+        local -a _ivm_actionable_incus_states
+        case "$words[1]" in
+          start) _ivm_actionable_incus_states=(STOPPED FROZEN) ;;
+          stop|reboot)
+            if (( ${words[(I)--force]} )); then
+              _ivm_actionable_incus_states=(RUNNING FROZEN ERROR)
+            else
+              _ivm_actionable_incus_states=(RUNNING)
+            fi ;;
+        esac
+        _ivm_add_vms_ungrouped 'VM' ${(f)"$(_ivm_vms_with_state_and_dir $_ivm_actionable_incus_states)"} ;;
       storage-status) compadd -- --json ;;
       mount)
         # 1=mount, then the action (ls/attach/shadow/detach); flags may sit between -> skip them.
@@ -358,7 +396,7 @@ case "$state" in
         # usually tweaks a few trailing chars, so completing the old name as an editable
         # starting point for the NEW name saves retyping it.
         _ivm_add_vms_ungrouped 'VM name (old to rename, or as a starting point to edit into the new name)' \
-          ${(f)"$(_ivm_vms_with_dir)"}
+          ${(f)"$(_ivm_vms_with_state_and_dir)"}
         ;;
       expose) _message 'host port, or host-port:guest-port (e.g. 8000 or 9000:8000)' ;;
       script)
