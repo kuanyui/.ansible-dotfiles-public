@@ -4348,9 +4348,10 @@ def cmd_storage_status(root: Path, *, as_json: bool, dry_run: bool) -> None:
     inspector: Path = root / "incus_storage_pool.py"
     if not inspector.exists():
         die(f"storage inspector not found at {inspector} - run `make incus-install` first")
-    inspector_cmd: list[str] = [sys.executable, str(inspector), "--root", str(root), "status"]
-    if as_json:
-        inspector_cmd.append("--json")
+    # `--json` is the inspector's TOP-level flag: it must precede the `status` subcommand
+    # (after it, argparse rejects it as an unrecognized argument).
+    inspector_cmd: list[str] = [sys.executable, str(inspector), "--root", str(root),
+                                *(["--json"] if as_json else []), "status"]
     run(inspector_cmd, dry_run=dry_run)
 
 
