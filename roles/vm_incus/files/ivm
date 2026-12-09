@@ -217,12 +217,16 @@ ANSI_YELLOW: str = "\033[33m"
 ANSI_RED: str = "\033[31m"
 ANSI_GRAY: str = "\033[90m"
 ANSI_BLUE: str = "\033[34m"
+ANSI_BRIGHT_WHITE: str = "\033[97m"
 COLOR_RESET: str = "\033[0m"
 # ANSI SGR (color) escapes, stripped to measure a colored table cell's VISIBLE width.
 ANSI_SGR_ESCAPE_PATTERN: re.Pattern[str] = re.compile(r"\033\[[0-9;]*m")
 # What the eye must land on amid ivm's output (the `+ incus ...` echoes, previews, `==>`
 # lines): VM names everywhere, plus the at-a-glance values `ivm info` highlights.
 HIGHLIGHT_COLOR: str = ANSI_BOLD_CYAN
+# Sparse files (`*.img`) + the word `sparse` in `ivm info`'s Storage tree: a sparse file's
+# apparent size is NOT what it occupies, so the eye must catch every one.
+SPARSE_FILE_COLOR: str = ANSI_YELLOW
 # `ivm list` / `ivm info` color a VM's state (and `list` its NAME) by incus state, with the
 # SAME colors as the zsh `_ivm` VM-name completion (its `list-colors` zstyle in
 # `_ivm_add_vms_ungrouped`) - keep the two in sync. Any other state stays uncolored.
@@ -237,10 +241,17 @@ INCUS_STATE_TO_ANSI_COLOR: dict[str, str] = {
 def colorize(text: str, ansi_color: str, *, stream: TextIO) -> str:
     """Wrap `text` in `ansi_color` (a palette constant above) for output on `stream`.
     No-op when `ansi_color` is empty, `stream` is not a TTY, or `NO_COLOR` is set, so
-    the escape codes never reach a file/pipe."""
+    the escape codes never reach a file/pipe. `text` may already hold colored segments
+    (a yellow `sparse` inside a gray note): `ansi_color` re-opens after each one's reset,
+    so the outer color doesn't end early."""
     if not ansi_color or os.environ.get("NO_COLOR") or not stream.isatty():
         return text
-    return f"{ansi_color}{text}{COLOR_RESET}"
+    return f"{ansi_color}{text.replace(COLOR_RESET, COLOR_RESET + ansi_color)}{COLOR_RESET}"
+
+
+def visible_width(text: str) -> int:
+    """`text`'s on-screen width: its length without ANSI color escapes."""
+    return len(ANSI_SGR_ESCAPE_PATTERN.sub("", text))
 
 
 def colorize_vm_name(name: str, *, stream: TextIO = sys.stderr) -> str:
@@ -2870,8 +2881,6 @@ def print_table(headers: list[str], rows: list[tuple[str, ...]], *, stream: Text
     listing (`list`, bare `cd`, ...); every row must have one cell per header. Cells
     may carry ANSI color escapes: widths count VISIBLE characters only, so colored
     cells still align."""
-    def visible_width(cell: str) -> int:
-        return len(ANSI_SGR_ESCAPE_PATTERN.sub("", cell))
     column_widths: list[int] = [len(header) for header in headers]
     for row in rows:
         for column_index, cell in enumerate(row):
@@ -3708,34 +3717,45 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
     pool_image_path: str = inspector_status.get("loop_file") or ""
     pool_image_footprint: dict[str, Any] = inspector_status.get("loop_footprint") or {}
     rows: list[StorageTreeRow | StorageTreeTextLine] = []
+
+    # Inline colors (plain off a TTY; `storage_tree_lines` aligns on VISIBLE width).
+    def sparse_file_text(text: str) -> str:
+        return colorize(text, SPARSE_FILE_COLOR, stream=sys.stdout)
+
+    sparse_word: str = sparse_file_text("sparse")
+    vm_name_text: str = colorize(name, HIGHLIGHT_COLOR, stream=sys.stdout)
     if not inspector_status:
         unavailable_reason: str = (f"pool `{storage_pool_name}` - the storage inspector covers `default` only"
                                    if storage_pool_name != "default"
                                    else "`incus_storage_pool.py` inspector failed or missing")
         rows.append(StorageTreeRow("host fs", note=f"unknown - {unavailable_reason}"))
-        rows.append(StorageTreeRow("└─ pool .img", note="unknown"))
+        rows.append(StorageTreeRow(f"└─ pool {sparse_file_text('.img')}", note="unknown"))
     elif not pool_image_path:
         rows.append(StorageTreeRow("host fs", note="n/a - the pool has no loop backing file",
                                    not_applicable_columns=STORAGE_TREE_COLUMNS))
-        rows.append(StorageTreeRow("└─ pool .img", note=f"none - `{storage_pool_driver}` pool is not a loop file",
+        rows.append(StorageTreeRow(f"└─ pool {sparse_file_text('.img')}",
+                                   note=f"none - `{storage_pool_driver}` pool is not a loop file",
                                    not_applicable_columns=STORAGE_TREE_COLUMNS))
     elif not pool_image_footprint.get("exists"):
-        rows.append(StorageTreeRow("host fs", note=f"unknown - can't stat {pool_image_path}"))
-        rows.append(StorageTreeRow(f"└─ {Path(pool_image_path).name}",
-                                   note=("sparse loop backing file; "
+        rows.append(StorageTreeRow("host fs", note=f"unknown - can't stat {sparse_file_text(pool_image_path)}"))
+        rows.append(StorageTreeRow(f"└─ {sparse_file_text(Path(pool_image_path).name)}",
+                                   note=(f"{sparse_word} loop backing file; "
                                          f"{pool_image_footprint.get('stat_error') or 'unreadable'}")))
     else:
         host_fs_mount_point: str = mount_point_containing(pool_image_path)
         host_fs_statvfs: os.statvfs_result = os.statvfs(host_fs_mount_point)
+        pool_image_file_name_text: str = sparse_file_text(Path(pool_image_path).name)
         rows.append(StorageTreeRow(
-            f"host fs {host_fs_mount_point}", note=f"holds {Path(pool_image_path).name}",
+            f"host fs {host_fs_mount_point}", note=f"holds {pool_image_file_name_text}",
             used_bytes=(host_fs_statvfs.f_blocks - host_fs_statvfs.f_bfree) * host_fs_statvfs.f_frsize,
             free_bytes=host_fs_statvfs.f_bavail * host_fs_statvfs.f_frsize,
             max_bytes=host_fs_statvfs.f_blocks * host_fs_statvfs.f_frsize))
         pool_image_on_disk_bytes: int = int(pool_image_footprint.get("on_disk_bytes") or 0)
         pool_image_logical_bytes: int = int(pool_image_footprint.get("logical_bytes") or 0)
         rows.append(StorageTreeRow(
-            f"└─ {Path(pool_image_path).name}", note="sparse loop backing file; USED = on host disk",
+            f"└─ {pool_image_file_name_text}",
+            note=(f"{sparse_word} loop backing file; "
+                  f"USED = {colorize('actually occupied', ANSI_BRIGHT_WHITE, stream=sys.stdout)}"),
             used_bytes=pool_image_on_disk_bytes,
             free_bytes=max(pool_image_logical_bytes - pool_image_on_disk_bytes, 0),
             max_bytes=pool_image_logical_bytes))
@@ -3782,15 +3802,16 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
     # note, so it stays in the (uncolored) label.
     vm_snapshot_count: int = int(snapshot_count) if snapshot_count.isdigit() else -1
     rows.append(StorageTreeRow(
-        f"      ├─ snapshots of {name}: {snapshot_count if vm_snapshot_count >= 0 else '?'}",
+        f"      ├─ snapshots of {vm_name_text}: {snapshot_count if vm_snapshot_count >= 0 else '?'}",
         not_applicable_columns=(STORAGE_TREE_COLUMNS if vm_snapshot_count == 0
                                 else ("FREE", "MAX", "%"))))
-    rows.append(StorageTreeRow(f"      └─ root.img of {name}", note="sparse raw disk image",
+    rows.append(StorageTreeRow(f"      └─ {sparse_file_text('root.img')} of {vm_name_text}",
+                               note=f"{sparse_word} raw disk image",
                                max_bytes=size_to_bytes(str(root_device.get("size", "")))))
     guest_root_df: tuple[int, int, int] | None = (
         guest_root_df_bytes(name) if status.upper() == "RUNNING" else None)
     rows.append(StorageTreeRow(
-        f"         └─ / in {name}",
+        f"         └─ / in {vm_name_text}",
         note="guest fs, its own `df /`" if status.upper() == "RUNNING" else "guest fs; vm not running",
         used_bytes=guest_root_df[0] if guest_root_df else None,
         free_bytes=guest_root_df[1] if guest_root_df else None,
@@ -3803,12 +3824,13 @@ def storage_tree_lines(rows: list[StorageTreeRow | StorageTreeTextLine]) -> list
     row (label + gray `(note)`, then the four figures right-aligned; a `StorageTreeTextLine`
     prints as-is, outside the columns), and a gray legend.
     % = USED / (USED + FREE) - `df`'s own formula, so a `df`-sourced row matches `df`'s Use%,
-    and a row whose FREE is MAX - USED reads USED / MAX. Widths are measured on the PLAIN
-    text, so the gray escapes never shift the figure columns."""
-    def plain_label_text(row: StorageTreeRow) -> str:
+    and a row whose FREE is MAX - USED reads USED / MAX. Widths count VISIBLE characters
+    only, so the color escapes in labels / notes never shift the figure columns."""
+    def label_with_note_text(row: StorageTreeRow) -> str:
         return f"{row.label} ({row.note})" if row.note else row.label
 
-    label_width: int = max(len(plain_label_text(row)) for row in rows if isinstance(row, StorageTreeRow)) + 2
+    label_width: int = max(visible_width(label_with_note_text(row))
+                           for row in rows if isinstance(row, StorageTreeRow)) + 2
 
     def number_cells(row: StorageTreeRow) -> list[str]:
         cells: list[str] = ["?" if num_bytes is None else human_size_like_df_h(num_bytes)
@@ -3828,7 +3850,7 @@ def storage_tree_lines(rows: list[StorageTreeRow | StorageTreeTextLine]) -> list
         used_cell, free_cell, max_cell, use_percent_cell = number_cells(row)
         colored_label_text: str = (
             f"{row.label} {colorize(f'({row.note})', ANSI_GRAY, stream=sys.stdout)}" if row.note else row.label)
-        label_padding: str = " " * (label_width - len(plain_label_text(row)))
+        label_padding: str = " " * (label_width - visible_width(label_with_note_text(row)))
         lines.append(f"  {colored_label_text}{label_padding}{used_cell:>6}{free_cell:>7}{max_cell:>7}"
                      f"{use_percent_cell:>6}")
     for legend_line in (
@@ -3836,7 +3858,8 @@ def storage_tree_lines(rows: list[StorageTreeRow | StorageTreeTextLine]) -> list
             "- = none, or no such figure for that row (a snapshot shares the pool, so no FREE / MAX)",
             "% = USED / (USED + FREE), like `df`; sizes in powers of 1024, like `df -h`",
             "allocated / unallocated / used / free (estimated) = `btrfs filesystem usage` Overall, as-is",
-            "sparse files grow on write and shrink only via fstrim/discard"):
+            f"{colorize('sparse', SPARSE_FILE_COLOR, stream=sys.stdout)} files grow on write "
+            "and shrink only via fstrim/discard"):
         lines.append(f"  {colorize(legend_line, ANSI_GRAY, stream=sys.stdout)}")
     return lines
 
