@@ -213,6 +213,17 @@ DISTRO_TO_ANSIBLE_OS_FAMILY: dict[str, str] = {
 # ivm prints names to BOTH stderr (status/previews) and stdout (`info`).
 VM_NAME_COLOR: str = "\033[1;36m"  # bold cyan
 COLOR_RESET: str = "\033[0m"
+# ANSI SGR (color) escapes, stripped to measure a colored table cell's VISIBLE width.
+ANSI_SGR_ESCAPE_PATTERN: re.Pattern[str] = re.compile(r"\033\[[0-9;]*m")
+# `ivm list` colors each VM's STATE + NAME cells by its incus state, with the SAME colors
+# as the zsh `_ivm` VM-name completion (its `list-colors` zstyle in
+# `_ivm_add_vms_ungrouped`) - keep the two in sync. Any other state stays uncolored.
+INCUS_STATE_TO_ANSI_COLOR: dict[str, str] = {
+    "RUNNING": "\033[32m",  # green
+    "FROZEN": "\033[33m",   # yellow
+    "ERROR": "\033[31m",    # red
+    "STOPPED": "\033[90m",  # gray
+}
 
 
 def colorize_vm_name(name: str, *, stream: TextIO = sys.stderr) -> str:
@@ -222,6 +233,16 @@ def colorize_vm_name(name: str, *, stream: TextIO = sys.stderr) -> str:
     if os.environ.get("NO_COLOR") or not stream.isatty():
         return name
     return f"{VM_NAME_COLOR}{name}{COLOR_RESET}"
+
+
+def colorize_by_incus_state(text: str, incus_state: str, *, stream: TextIO = sys.stdout) -> str:
+    """Wrap `text` in the `INCUS_STATE_TO_ANSI_COLOR` color of `incus_state` (the
+    `incus list` STATE word, any case). Same TTY + `NO_COLOR` gating as
+    `colorize_vm_name`; a state outside the map returns `text` unchanged."""
+    ansi_color: str | None = INCUS_STATE_TO_ANSI_COLOR.get(incus_state.upper())
+    if ansi_color is None or os.environ.get("NO_COLOR") or not stream.isatty():
+        return text
+    return f"{ansi_color}{text}{COLOR_RESET}"
 
 
 def ansible_os_family_of(doc: Template) -> str:
@@ -2836,13 +2857,18 @@ def cmd_gui(name: str, *, dry_run: bool) -> None:
 def print_table(headers: list[str], rows: list[tuple[str, ...]], *, stream: TextIO = sys.stdout) -> None:
     """Print `rows` as a left-aligned, two-space-gutter table under `headers`, each
     column sized to its widest cell (trailing pad stripped). REUSABLE by any ivm
-    listing (`list`, bare `cd`, ...); every row must have one cell per header."""
+    listing (`list`, bare `cd`, ...); every row must have one cell per header. Cells
+    may carry ANSI color escapes: widths count VISIBLE characters only, so colored
+    cells still align."""
+    def visible_width(cell: str) -> int:
+        return len(ANSI_SGR_ESCAPE_PATTERN.sub("", cell))
     column_widths: list[int] = [len(header) for header in headers]
     for row in rows:
         for column_index, cell in enumerate(row):
-            column_widths[column_index] = max(column_widths[column_index], len(cell))
+            column_widths[column_index] = max(column_widths[column_index], visible_width(cell))
     def format_row(cells: tuple[str, ...]) -> str:
-        return "  ".join(cell.ljust(column_widths[i]) for i, cell in enumerate(cells)).rstrip()
+        return "  ".join(cell + " " * (column_widths[i] - visible_width(cell))
+                         for i, cell in enumerate(cells)).rstrip()
     print(format_row(tuple(headers)), file=stream)
     for row in rows:
         print(format_row(row), file=stream)
@@ -3060,7 +3086,7 @@ def cmd_list(list_args: list[str], *, dry_run: bool) -> None:
         vm_timestamps: InstanceTimestamps = instance_timestamps_by_vm_name.get(
             name, InstanceTimestamps(None, None, None))
         table_rows.append((
-            state, name,
+            colorize_by_incus_state(state, state), colorize_by_incus_state(name, state),
             guest_mem or running_gap,
             mem_host,
             disk,

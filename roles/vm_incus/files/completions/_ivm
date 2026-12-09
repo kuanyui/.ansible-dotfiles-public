@@ -241,7 +241,8 @@ _ivm_add_vms_ungrouped() {
   # list-colors style set for one tag (`vms`) applies only to that tag's matches - see
   # zshmodules(1) "Colored completion listings" + zshcompsys(1) `list-colors`. The context
   # is ivm's `vms` tag only: more specific than a global `:completion:*` list-colors, so it
-  # wins here and nowhere else.
+  # wins here and nowhere else. `ivm list` colors its STATE + NAME cells the same way -
+  # keep these codes in sync with `INCUS_STATE_TO_ANSI_COLOR` in `ivm`.
   zstyle ':completion:*:*:ivm:*:vms' list-colors \
     '=(#b)([^ ]##)* -- (RUNNING)*=0=32=32' \
     '=(#b)([^ ]##)* -- (FROZEN)*=0=33=33' \
