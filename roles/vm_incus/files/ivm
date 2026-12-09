@@ -206,43 +206,52 @@ DISTRO_TO_ANSIBLE_OS_FAMILY: dict[str, str] = {
     "fedora": "RedHat",
 }
 
-# VM instance names get lost in ivm's output (the `+ incus ...` echoes, previews,
-# `==>` status lines). Color them bold-cyan so they stand out, but ONLY when the
-# target stream is a TTY and NO_COLOR is unset - redirected/piped output (and a
-# `--dry-run` captured to a file) must stay plain. Gating is per-stream because
-# ivm prints names to BOTH stderr (status/previews) and stdout (`info`).
-VM_NAME_COLOR: str = "\033[1;36m"  # bold cyan
+# ivm's ONE color palette (ANSI SGR escapes) + ONE gate (`colorize`): every colored output
+# picks a constant below and goes through `colorize`, never a raw escape code. Colors apply
+# ONLY when the target stream is a TTY and NO_COLOR is unset - redirected/piped output (and
+# a `--dry-run` captured to a file) must stay plain. Gating is per-stream because ivm
+# prints to BOTH stderr (status/previews) and stdout (`info`, `list`).
+ANSI_BOLD_CYAN: str = "\033[1;36m"
+ANSI_GREEN: str = "\033[32m"
+ANSI_YELLOW: str = "\033[33m"
+ANSI_RED: str = "\033[31m"
+ANSI_GRAY: str = "\033[90m"
 COLOR_RESET: str = "\033[0m"
 # ANSI SGR (color) escapes, stripped to measure a colored table cell's VISIBLE width.
 ANSI_SGR_ESCAPE_PATTERN: re.Pattern[str] = re.compile(r"\033\[[0-9;]*m")
-# `ivm list` colors each VM's STATE + NAME cells by its incus state, with the SAME colors
-# as the zsh `_ivm` VM-name completion (its `list-colors` zstyle in
+# What the eye must land on amid ivm's output (the `+ incus ...` echoes, previews, `==>`
+# lines): VM names everywhere, plus the at-a-glance values `ivm info` highlights.
+HIGHLIGHT_COLOR: str = ANSI_BOLD_CYAN
+# `ivm list` / `ivm info` color a VM's state (and `list` its NAME) by incus state, with the
+# SAME colors as the zsh `_ivm` VM-name completion (its `list-colors` zstyle in
 # `_ivm_add_vms_ungrouped`) - keep the two in sync. Any other state stays uncolored.
 INCUS_STATE_TO_ANSI_COLOR: dict[str, str] = {
-    "RUNNING": "\033[32m",  # green
-    "FROZEN": "\033[33m",   # yellow
-    "ERROR": "\033[31m",    # red
-    "STOPPED": "\033[90m",  # gray
+    "RUNNING": ANSI_GREEN,
+    "FROZEN": ANSI_YELLOW,
+    "ERROR": ANSI_RED,
+    "STOPPED": ANSI_GRAY,
 }
 
 
+def colorize(text: str, ansi_color: str, *, stream: TextIO) -> str:
+    """Wrap `text` in `ansi_color` (a palette constant above) for output on `stream`.
+    No-op when `ansi_color` is empty, `stream` is not a TTY, or `NO_COLOR` is set, so
+    the escape codes never reach a file/pipe."""
+    if not ansi_color or os.environ.get("NO_COLOR") or not stream.isatty():
+        return text
+    return f"{ansi_color}{text}{COLOR_RESET}"
+
+
 def colorize_vm_name(name: str, *, stream: TextIO = sys.stderr) -> str:
-    """Wrap a VM name in color for human-facing output on `stream` (default
-    stderr; pass `sys.stdout` for names printed there). No-op when `stream` is not
-    a TTY or `NO_COLOR` is set, so the escape codes never reach a file/pipe."""
-    if os.environ.get("NO_COLOR") or not stream.isatty():
-        return name
-    return f"{VM_NAME_COLOR}{name}{COLOR_RESET}"
+    """A VM name in `HIGHLIGHT_COLOR` (default stream stderr; pass `sys.stdout` for
+    names printed there)."""
+    return colorize(name, HIGHLIGHT_COLOR, stream=stream)
 
 
 def colorize_by_incus_state(text: str, incus_state: str, *, stream: TextIO = sys.stdout) -> str:
-    """Wrap `text` in the `INCUS_STATE_TO_ANSI_COLOR` color of `incus_state` (the
-    `incus list` STATE word, any case). Same TTY + `NO_COLOR` gating as
-    `colorize_vm_name`; a state outside the map returns `text` unchanged."""
-    ansi_color: str | None = INCUS_STATE_TO_ANSI_COLOR.get(incus_state.upper())
-    if ansi_color is None or os.environ.get("NO_COLOR") or not stream.isatty():
-        return text
-    return f"{ansi_color}{text}{COLOR_RESET}"
+    """`text` in the `INCUS_STATE_TO_ANSI_COLOR` color of `incus_state` (the `incus
+    list` STATE word, any case); a state outside the map leaves `text` uncolored."""
+    return colorize(text, INCUS_STATE_TO_ANSI_COLOR.get(incus_state.upper(), ""), stream=stream)
 
 
 def ansible_os_family_of(doc: Template) -> str:
@@ -3599,6 +3608,9 @@ def cmd_info(name: str, root: Path) -> None:
     # implicitly by `expose`) or a dynamic lease that may change across host/VM reboots -
     # an unlabelled address reads as stable, which a dynamic lease is not.
     pinned_static_ipv4: str = eth0_device.get("ipv4.address", "") or ""
+    # At-a-glance values (the live IP, the forward endpoints below) get HIGHLIGHT_COLOR;
+    # placeholders and the explanatory notes stay plain, so color = "a real value to use".
+    highlighted_ipv4: str = colorize(ipv4, HIGHLIGHT_COLOR, stream=sys.stdout)
     ip_display: str
     if status.upper() != "RUNNING":
         ip_display = (f"(vm not running; static {pinned_static_ipv4} pinned)"
@@ -3606,9 +3618,9 @@ def cmd_info(name: str, root: Path) -> None:
     elif not ipv4:
         ip_display = "(no IPv4 lease yet)"
     elif pinned_static_ipv4:
-        ip_display = f"{ipv4}  (static - survives host/VM reboots)"
+        ip_display = f"{highlighted_ipv4}  (static - survives host/VM reboots)"
     else:
-        ip_display = f"{ipv4}  (dynamic dhcp lease - `ivm set static-ip` to pin)"
+        ip_display = f"{highlighted_ipv4}  (dynamic dhcp lease - `ivm set static-ip` to pin)"
 
     def field(label: str, value: str) -> None:
         # 2-space indent + label padded so all values line up at one column across groups.
@@ -3616,7 +3628,7 @@ def cmd_info(name: str, root: Path) -> None:
 
     print(f"VM: {colorize_vm_name(name, stream=sys.stdout)}")
     print("\nBasic")
-    field("status", status)
+    field("status", colorize_by_incus_state(status, status))
     # created / last started: the two timestamps incus keeps. It records STARTS only,
     # never a stop time - hence the label "last started", not "last on/off". Same
     # sources and fallbacks as the `ivm list` CREATED / UP/LAST-ON columns.
@@ -3678,8 +3690,10 @@ def cmd_info(name: str, root: Path) -> None:
     if expose_forwards:
         print("  forwards:")
         for expose_forward in expose_forwards:
-            print(f"    host {expose_forward.listen_address}:{expose_forward.host_port}"
-                  f" -> guest :{expose_forward.guest_port}")
+            forward_host_endpoint: str = f"{expose_forward.listen_address}:{expose_forward.host_port}"
+            forward_guest_endpoint: str = f":{expose_forward.guest_port}"
+            print(f"    host {colorize(forward_host_endpoint, HIGHLIGHT_COLOR, stream=sys.stdout)}"
+                  f" -> guest {colorize(forward_guest_endpoint, HIGHLIGHT_COLOR, stream=sys.stdout)}")
     else:
         field("forwards", "(none; `ivm expose <port>` to add)")
     # Mounts: full virtio-fs detail (device name, [ro], shadow masks) - SAME rendering as
