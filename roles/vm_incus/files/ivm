@@ -216,6 +216,7 @@ ANSI_GREEN: str = "\033[32m"
 ANSI_YELLOW: str = "\033[33m"
 ANSI_RED: str = "\033[31m"
 ANSI_GRAY: str = "\033[90m"
+ANSI_BLUE: str = "\033[34m"
 COLOR_RESET: str = "\033[0m"
 # ANSI SGR (color) escapes, stripped to measure a colored table cell's VISIBLE width.
 ANSI_SGR_ESCAPE_PATTERN: re.Pattern[str] = re.compile(r"\033\[[0-9;]*m")
@@ -3601,6 +3602,16 @@ class StorageTreeRow(NamedTuple):
     not_applicable_columns: tuple[str, ...] = ()
 
 
+class StorageTreeTextLine(NamedTuple):
+    """A Storage-tree line OUTSIDE the USED / FREE / MAX / % columns: `plain_text` (tree
+    glyphs + label), then `colored_text` in `ansi_color`. For figures whose own shape doesn't
+    fit those columns - btrfs's `allocated / unallocated / used / free (estimated)`."""
+
+    plain_text: str
+    colored_text: str
+    ansi_color: str
+
+
 def human_size_like_df_h(num_bytes: int) -> str:
     """A byte count the way `df -h` prints it (powers of 1024, one-letter unit): one decimal
     below 10 (`5.0G`), else a whole number (`42G`) - table-cell brief, unlike the 2-decimal
@@ -3618,14 +3629,24 @@ def human_size_like_df_h(num_bytes: int) -> str:
     return f"{round(size_in_unit)}{unit_letters[unit_index]}"
 
 
-def btrfs_chunk_usage(btrfs_mountpoint: str) -> tuple[int, int, int] | None:
-    """(chunk-allocated, unallocated, device size) BYTES of the btrfs mounted at
-    `btrfs_mountpoint`, from the `Overall:` lines of `btrfs filesystem usage --raw`. Those come
-    from ioctls with no capability check (BTRFS_IOC_SPACE_INFO / FS_INFO / DEV_INFO), so no root
-    is needed; only the per-device chunk detail after them needs CAP_SYS_ADMIN (btrfs-progs
-    then prints a `run as root` warning, which is fine - stdout is parsed regardless of the exit
-    code). `btrfs` usually lives in /usr/sbin, outside an unprivileged PATH. None when the
-    binary is missing, the mountpoint can't be opened, or the output lacks those lines."""
+class BtrfsOverallUsage(NamedTuple):
+    """The `Overall:` figures of `btrfs filesystem usage`, named after its own labels. Per
+    btrfs-progs `cmds/filesystem-usage.c`: `Device allocated` / `Used` are RAW (a DUP
+    profile counts twice), `Free (estimated)` is divided by the data ratio."""
+
+    device_allocated_bytes: int
+    device_unallocated_bytes: int
+    used_bytes: int
+    free_estimated_bytes: int
+
+
+def btrfs_overall_usage(btrfs_mountpoint: str) -> BtrfsOverallUsage | None:
+    """`btrfs filesystem usage --raw <btrfs_mountpoint>`'s `Overall:` figures. They come from
+    BTRFS_IOC_SPACE_INFO + device info, not the chunk tree, so no root is needed; only the
+    per-device detail after them does (btrfs-progs then warns `run as root` - fine, stdout is
+    parsed regardless of the exit code). `btrfs` usually lives in /usr/sbin, outside an
+    unprivileged PATH. None when the binary is missing, the mountpoint can't be opened, or
+    the output lacks those lines (e.g. RAID5/6, where non-root btrfs-progs skips `Overall:`)."""
     btrfs_binary: str | None = shutil.which("btrfs") or next(
         (candidate for candidate in ("/usr/sbin/btrfs", "/sbin/btrfs") if os.access(candidate, os.X_OK)),
         None)
@@ -3637,16 +3658,20 @@ def btrfs_chunk_usage(btrfs_mountpoint: str) -> tuple[int, int, int] | None:
             capture_output=True, text=True, timeout=5)
     except (subprocess.TimeoutExpired, OSError):
         return None
-    overall_bytes_by_field: dict[str, int] = {}
+    overall_bytes_by_label: dict[str, int] = {}
     for usage_line in result.stdout.splitlines():
+        # `Free (estimated):` carries a `(min: N)` suffix after its number.
         usage_match: re.Match[str] | None = re.match(
-            r"\s*(Device size|Device allocated|Device unallocated):\s+(\d+)\s*$", usage_line)
+            r"\s*(Device allocated|Device unallocated|Used|Free \(estimated\)):\s+(-?\d+)(\s|$)", usage_line)
         if usage_match:
-            overall_bytes_by_field[usage_match.group(1)] = int(usage_match.group(2))
-    if len(overall_bytes_by_field) < 3:
+            overall_bytes_by_label.setdefault(usage_match.group(1), int(usage_match.group(2)))
+    if len(overall_bytes_by_label) < 4:
         return None
-    return (overall_bytes_by_field["Device allocated"], overall_bytes_by_field["Device unallocated"],
-            overall_bytes_by_field["Device size"])
+    return BtrfsOverallUsage(
+        device_allocated_bytes=overall_bytes_by_label["Device allocated"],
+        device_unallocated_bytes=overall_bytes_by_label["Device unallocated"],
+        used_bytes=overall_bytes_by_label["Used"],
+        free_estimated_bytes=overall_bytes_by_label["Free (estimated)"])
 
 
 def mount_point_containing(host_path: str) -> str:
@@ -3658,7 +3683,7 @@ def mount_point_containing(host_path: str) -> str:
 
 
 def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict[str, Any],
-                           snapshot_count: str) -> list[StorageTreeRow]:
+                           snapshot_count: str) -> list[StorageTreeRow | StorageTreeTextLine]:
     """`ivm info`'s Storage tree, OUTERMOST level first - each row lives INSIDE the one above:
     host filesystem -> the pool's loop backing file (`.img`) -> the pool filesystem -> this VM's
     snapshots + `root.img` -> the guest's own `/`. Every figure ivm can read WITHOUT root is
@@ -3682,7 +3707,7 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
     storage_pool_driver: str = (inspector_status.get("live_pool") or {}).get("driver") or "?"
     pool_image_path: str = inspector_status.get("loop_file") or ""
     pool_image_footprint: dict[str, Any] = inspector_status.get("loop_footprint") or {}
-    rows: list[StorageTreeRow] = []
+    rows: list[StorageTreeRow | StorageTreeTextLine] = []
     if not inspector_status:
         unavailable_reason: str = (f"pool `{storage_pool_name}` - the storage inspector covers `default` only"
                                    if storage_pool_name != "default"
@@ -3714,31 +3739,44 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
             used_bytes=pool_image_on_disk_bytes,
             free_bytes=max(pool_image_logical_bytes - pool_image_on_disk_bytes, 0),
             max_bytes=pool_image_logical_bytes))
-    pool_space: dict[str, Any] = inspector_status.get("pool_space") or {}
-    pool_used_bytes: int | None = (int(pool_space.get("space_used_bytes") or 0)
-                                   if pool_space.get("available") else None)
-    pool_max_bytes: int | None = (int(pool_space.get("space_total_bytes") or 0)
-                                  if pool_space.get("available") else None)
-    rows.append(StorageTreeRow(
-        f"   └─ {storage_pool_driver} pool `{storage_pool_name}`", note="ALL VMs + cached images + snapshots",
-        used_bytes=pool_used_bytes,
-        free_bytes=(pool_max_bytes - pool_used_bytes
-                    if pool_used_bytes is not None and pool_max_bytes is not None else None),
-        max_bytes=pool_max_bytes))
+    pool_label_text: str = f"   └─ {storage_pool_driver} pool `{storage_pool_name}`"
+    pool_note: str = "ALL VMs + cached images + snapshots"
     if storage_pool_driver == "btrfs":
+        # Both btrfs lines skip the columns: chunk allocation has no USED / FREE / MAX shape,
+        # so btrfs's own `btrfs filesystem usage` Overall figures print as-is, named as btrfs
+        # names them (they supersede statfs's used / free for this pool).
         btrfs_mountpoint: str = (inspector_status.get("mountpoint")
                                  or f"{INCUS_VAR_DIR}/storage-pools/{storage_pool_name}")
-        chunk_usage: tuple[int, int, int] | None = btrfs_chunk_usage(btrfs_mountpoint)
-        rows.append(StorageTreeRow(
-            "      │  same pool, counted by chunk", note="USED = chunk-allocated",
-            used_bytes=chunk_usage[0] if chunk_usage else None,
-            free_bytes=chunk_usage[1] if chunk_usage else None,
-            max_bytes=chunk_usage[2] if chunk_usage else None))
-    elif storage_pool_driver == "?":
-        rows.append(StorageTreeRow("      │  same pool, counted by chunk", note="pool driver unknown"))
+        btrfs_usage: BtrfsOverallUsage | None = btrfs_overall_usage(btrfs_mountpoint)
+
+        def btrfs_figure(num_bytes: int | None) -> str:
+            return "?" if num_bytes is None else human_size_like_df_h(num_bytes)
+
+        rows.append(StorageTreeTextLine(f"{pool_label_text} ", f"({pool_note})", ANSI_GRAY))
+        rows.append(StorageTreeTextLine(
+            "      │  ",
+            f"allocated: {btrfs_figure(btrfs_usage.device_allocated_bytes if btrfs_usage else None)}, "
+            f"unallocated: {btrfs_figure(btrfs_usage.device_unallocated_bytes if btrfs_usage else None)}, "
+            f"used: {btrfs_figure(btrfs_usage.used_bytes if btrfs_usage else None)}, "
+            f"free (estimated): {btrfs_figure(btrfs_usage.free_estimated_bytes if btrfs_usage else None)}",
+            ANSI_BLUE))
     else:
-        rows.append(StorageTreeRow("      │  same pool, counted by chunk", note="btrfs only",
-                                   not_applicable_columns=STORAGE_TREE_COLUMNS))
+        pool_space: dict[str, Any] = inspector_status.get("pool_space") or {}
+        pool_used_bytes: int | None = (int(pool_space.get("space_used_bytes") or 0)
+                                       if pool_space.get("available") else None)
+        pool_max_bytes: int | None = (int(pool_space.get("space_total_bytes") or 0)
+                                      if pool_space.get("available") else None)
+        rows.append(StorageTreeRow(
+            pool_label_text, note=pool_note,
+            used_bytes=pool_used_bytes,
+            free_bytes=(pool_max_bytes - pool_used_bytes
+                        if pool_used_bytes is not None and pool_max_bytes is not None else None),
+            max_bytes=pool_max_bytes))
+        rows.append(StorageTreeTextLine(
+            "      │  ",
+            "(allocated / unallocated: ? - pool driver unknown)" if storage_pool_driver == "?"
+            else "(allocated / unallocated: n/a - not a btrfs pool)",
+            ANSI_GRAY))
     # A snapshot shares the pool's capacity: it has a size (USED - root-only) but no FREE /
     # MAX / % of its own. None at all -> every column `-`. The count is a figure, not a
     # note, so it stays in the (uncolored) label.
@@ -3760,16 +3798,17 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
     return rows
 
 
-def storage_tree_lines(rows: list[StorageTreeRow]) -> list[str]:
+def storage_tree_lines(rows: list[StorageTreeRow | StorageTreeTextLine]) -> list[str]:
     """The Storage group as aligned lines: a `Storage  USED FREE MAX %` header, one line per
-    row (label + gray `(note)`, then the four figures right-aligned), and a gray legend.
+    row (label + gray `(note)`, then the four figures right-aligned; a `StorageTreeTextLine`
+    prints as-is, outside the columns), and a gray legend.
     % = USED / (USED + FREE) - `df`'s own formula, so a `df`-sourced row matches `df`'s Use%,
     and a row whose FREE is MAX - USED reads USED / MAX. Widths are measured on the PLAIN
     text, so the gray escapes never shift the figure columns."""
     def plain_label_text(row: StorageTreeRow) -> str:
         return f"{row.label} ({row.note})" if row.note else row.label
 
-    label_width: int = max(len(plain_label_text(row)) for row in rows) + 2
+    label_width: int = max(len(plain_label_text(row)) for row in rows if isinstance(row, StorageTreeRow)) + 2
 
     def number_cells(row: StorageTreeRow) -> list[str]:
         cells: list[str] = ["?" if num_bytes is None else human_size_like_df_h(num_bytes)
@@ -3783,6 +3822,9 @@ def storage_tree_lines(rows: list[StorageTreeRow]) -> list[str]:
 
     lines: list[str] = [f"{'Storage':<{label_width + 2}}{'USED':>6}{'FREE':>7}{'MAX':>7}{'%':>6}"]
     for row in rows:
+        if isinstance(row, StorageTreeTextLine):
+            lines.append(f"  {row.plain_text}{colorize(row.colored_text, row.ansi_color, stream=sys.stdout)}")
+            continue
         used_cell, free_cell, max_cell, use_percent_cell = number_cells(row)
         colored_label_text: str = (
             f"{row.label} {colorize(f'({row.note})', ANSI_GRAY, stream=sys.stdout)}" if row.note else row.label)
@@ -3793,6 +3835,7 @@ def storage_tree_lines(rows: list[StorageTreeRow]) -> list[str]:
             "? = exists, but ivm can't read it (needs root, VM not running, or a probe failed)",
             "- = none, or no such figure for that row (a snapshot shares the pool, so no FREE / MAX)",
             "% = USED / (USED + FREE), like `df`; sizes in powers of 1024, like `df -h`",
+            "allocated / unallocated / used / free (estimated) = `btrfs filesystem usage` Overall, as-is",
             "sparse files grow on write and shrink only via fstrim/discard"):
         lines.append(f"  {colorize(legend_line, ANSI_GRAY, stream=sys.stdout)}")
     return lines
