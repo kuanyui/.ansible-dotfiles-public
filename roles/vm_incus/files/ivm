@@ -2917,16 +2917,16 @@ def qemu_host_rss(qemu_pid: str) -> str | None:
     return human_iec_bytes(int(rss_match.group(1)) * 1024) if rss_match else None
 
 
-def guest_disk_used(name: str) -> str | None:
-    """USED bytes of the VM's root filesystem, read LIVE from inside the guest via
-    `incus exec <name> -- df -Pk /` (POSIX `df`, 1-KiB blocks; `-P` keeps each entry on one
+def guest_root_df_bytes(name: str) -> tuple[int, int, int] | None:
+    """(used, avail, total) BYTES of the VM's root filesystem, read LIVE from inside the guest
+    via `incus exec <name> -- df -Pk /` (POSIX `df`, 1-KiB blocks; `-P` keeps each entry on one
     line). This is a DIRECT exec - reliable, unlike incus's periodic guest-agent disk metric
     (`incus list -c D`), which for VMs is famously sporadic (lxc/incus#259). Needs NO host
     root: `incus exec` already runs as root inside the guest (the same path as `ivm sh-root`).
-    NOTE: this is the GUEST filesystem's used space, which can sit below the host's real
-    `root.img` btrfs footprint until the guest `fstrim`s freed blocks back. A 5s timeout keeps
-    one wedged VM from hanging the whole listing. Returns a `human_iec_bytes` string, or None
-    (caller prints a placeholder) when the VM is unreachable or `df` output is unparseable."""
+    NOTE: this is the GUEST filesystem's view, which can sit below the host's real `root.img`
+    btrfs footprint until the guest `fstrim`s freed blocks back. A 5s timeout keeps one wedged
+    VM from hanging the whole listing. None (caller prints a placeholder) when the VM is
+    unreachable or `df` output is unparseable."""
     try:
         result: subprocess.CompletedProcess[str] = subprocess.run(
             ["incus", "exec", name, "--", "df", "-Pk", "/"],
@@ -2940,9 +2940,17 @@ def guest_disk_used(name: str) -> str | None:
     if len(df_lines) < 2:  # header + one data line expected
         return None
     df_fields: list[str] = df_lines[-1].split()  # Filesystem 1K-blocks Used Avail Cap Mount
-    if len(df_fields) < 3 or not df_fields[2].isdigit():
+    if len(df_fields) < 4 or not all(df_field.isdigit() for df_field in df_fields[1:4]):
         return None
-    return human_iec_bytes(int(df_fields[2]) * 1024)
+    total_kib, used_kib, avail_kib = (int(df_field) for df_field in df_fields[1:4])
+    return used_kib * 1024, avail_kib * 1024, total_kib * 1024
+
+
+def guest_disk_used(name: str) -> str | None:
+    """`ivm list`'s DISK cell: the USED part of `guest_root_df_bytes` as a `human_iec_bytes`
+    string; None when unreadable."""
+    guest_root_df: tuple[int, int, int] | None = guest_root_df_bytes(name)
+    return human_iec_bytes(guest_root_df[0]) if guest_root_df else None
 
 
 class InstanceTimestamps(NamedTuple):
@@ -3575,6 +3583,210 @@ def _guest_status_values(name: str, status: str) -> tuple[str, str]:
     return sudo_val, ssh_display
 
 
+STORAGE_TREE_COLUMNS: tuple[str, ...] = ("USED", "FREE", "MAX", "%")
+
+
+class StorageTreeRow(NamedTuple):
+    """One row of `ivm info`'s Storage tree. A byte figure of None prints `?` (it exists, but
+    ivm cannot read it); a column named in `not_applicable_columns` prints `-` (the concept
+    does not exist for this row - e.g. a snapshot shares the pool's capacity, so it has no
+    FREE / MAX of its own)."""
+
+    label: str
+    used_bytes: int | None = None
+    free_bytes: int | None = None
+    max_bytes: int | None = None
+    not_applicable_columns: tuple[str, ...] = ()
+
+
+def human_size_like_df_h(num_bytes: int) -> str:
+    """A byte count the way `df -h` prints it (powers of 1024, one-letter unit): one decimal
+    below 10 (`5.0G`), else a whole number (`42G`) - table-cell brief, unlike the 2-decimal
+    `human_iec_bytes`."""
+    unit_letters: tuple[str, ...] = ("B", "K", "M", "G", "T", "P")
+    unit_index: int = 0
+    size_in_unit: float = float(num_bytes)
+    while size_in_unit >= 1024.0 and unit_index < len(unit_letters) - 1:
+        size_in_unit /= 1024.0
+        unit_index += 1
+    if unit_index == 0:
+        return f"{num_bytes}B"
+    if size_in_unit < 10:
+        return f"{size_in_unit:.1f}{unit_letters[unit_index]}"
+    return f"{round(size_in_unit)}{unit_letters[unit_index]}"
+
+
+def btrfs_chunk_usage(btrfs_mountpoint: str) -> tuple[int, int, int] | None:
+    """(chunk-allocated, unallocated, device size) BYTES of the btrfs mounted at
+    `btrfs_mountpoint`, from the `Overall:` lines of `btrfs filesystem usage --raw`. Those come
+    from ioctls with no capability check (BTRFS_IOC_SPACE_INFO / FS_INFO / DEV_INFO), so no root
+    is needed; only the per-device chunk detail after them needs CAP_SYS_ADMIN (btrfs-progs
+    then prints a `run as root` warning, which is fine - stdout is parsed regardless of the exit
+    code). `btrfs` usually lives in /usr/sbin, outside an unprivileged PATH. None when the
+    binary is missing, the mountpoint can't be opened, or the output lacks those lines."""
+    btrfs_binary: str | None = shutil.which("btrfs") or next(
+        (candidate for candidate in ("/usr/sbin/btrfs", "/sbin/btrfs") if os.access(candidate, os.X_OK)),
+        None)
+    if btrfs_binary is None:
+        return None
+    try:
+        result: subprocess.CompletedProcess[str] = subprocess.run(
+            [btrfs_binary, "filesystem", "usage", "--raw", btrfs_mountpoint],
+            capture_output=True, text=True, timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    overall_bytes_by_field: dict[str, int] = {}
+    for usage_line in result.stdout.splitlines():
+        usage_match: re.Match[str] | None = re.match(
+            r"\s*(Device size|Device allocated|Device unallocated):\s+(\d+)\s*$", usage_line)
+        if usage_match:
+            overall_bytes_by_field[usage_match.group(1)] = int(usage_match.group(2))
+    if len(overall_bytes_by_field) < 3:
+        return None
+    return (overall_bytes_by_field["Device allocated"], overall_bytes_by_field["Device unallocated"],
+            overall_bytes_by_field["Device size"])
+
+
+def mount_point_containing(host_path: str) -> str:
+    """The mount point of the host filesystem that holds `host_path` (walks up to `/`)."""
+    candidate_dir: str = os.path.dirname(os.path.abspath(host_path))
+    while not os.path.ismount(candidate_dir):
+        candidate_dir = os.path.dirname(candidate_dir)
+    return candidate_dir
+
+
+def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict[str, Any],
+                           snapshot_count: str) -> list[StorageTreeRow]:
+    """`ivm info`'s Storage tree, OUTERMOST level first - each row lives INSIDE the one above:
+    host filesystem -> the pool's loop backing file (`.img`) -> the pool filesystem -> this VM's
+    snapshots + `root.img` -> the guest's own `/`. Every figure ivm can read WITHOUT root is
+    filled; the root-only ones (`root.img` on-disk bytes - its dir is root-only, incus mode
+    0700 - and snapshot sizes) stay None -> `?`, never a guess. Every row prints every run.
+    The pool side (which `.img` backs the pool, its footprint, the pool's used/total, driver,
+    mountpoint) comes from the SAME inspector `ivm storage-status` runs
+    (`incus_storage_pool.py status --json`), so the two commands can never disagree; that
+    inspector covers the `default` pool only."""
+    storage_pool_name: str = root_device.get("pool") or "default"
+    inspector_status: dict[str, Any] = {}
+    storage_inspector: Path = root / "incus_storage_pool.py"
+    if storage_pool_name == "default" and storage_inspector.is_file():
+        try:
+            # `--json` is the inspector's TOP-level flag: it must precede the `status` subcommand.
+            parsed_inspector_status: Any = json.loads(capture(
+                [sys.executable, str(storage_inspector), "--root", str(root), "--json", "status"]) or "{}")
+        except json.JSONDecodeError:
+            parsed_inspector_status = {}
+        inspector_status = parsed_inspector_status if isinstance(parsed_inspector_status, dict) else {}
+    storage_pool_driver: str = (inspector_status.get("live_pool") or {}).get("driver") or "?"
+    pool_image_path: str = inspector_status.get("loop_file") or ""
+    pool_image_footprint: dict[str, Any] = inspector_status.get("loop_footprint") or {}
+    rows: list[StorageTreeRow] = []
+    if not inspector_status:
+        unavailable_reason: str = (f"pool `{storage_pool_name}` - the storage inspector covers `default` only"
+                                   if storage_pool_name != "default"
+                                   else "`incus_storage_pool.py` inspector failed or missing")
+        rows.append(StorageTreeRow(f"host fs (unknown - {unavailable_reason})"))
+        rows.append(StorageTreeRow("└─ pool .img (unknown)"))
+    elif not pool_image_path:
+        rows.append(StorageTreeRow("host fs (n/a - the pool has no loop backing file)",
+                                   not_applicable_columns=STORAGE_TREE_COLUMNS))
+        rows.append(StorageTreeRow(f"└─ pool .img (none - `{storage_pool_driver}` pool is not a loop file)",
+                                   not_applicable_columns=STORAGE_TREE_COLUMNS))
+    elif not pool_image_footprint.get("exists"):
+        rows.append(StorageTreeRow(f"host fs (unknown - can't stat {pool_image_path})"))
+        rows.append(StorageTreeRow(f"└─ {Path(pool_image_path).name} (sparse loop backing file; "
+                                   f"{pool_image_footprint.get('stat_error') or 'unreadable'})"))
+    else:
+        host_fs_mount_point: str = mount_point_containing(pool_image_path)
+        host_fs_statvfs: os.statvfs_result = os.statvfs(host_fs_mount_point)
+        rows.append(StorageTreeRow(
+            f"host fs {host_fs_mount_point} (holds {Path(pool_image_path).name})",
+            used_bytes=(host_fs_statvfs.f_blocks - host_fs_statvfs.f_bfree) * host_fs_statvfs.f_frsize,
+            free_bytes=host_fs_statvfs.f_bavail * host_fs_statvfs.f_frsize,
+            max_bytes=host_fs_statvfs.f_blocks * host_fs_statvfs.f_frsize))
+        pool_image_on_disk_bytes: int = int(pool_image_footprint.get("on_disk_bytes") or 0)
+        pool_image_logical_bytes: int = int(pool_image_footprint.get("logical_bytes") or 0)
+        rows.append(StorageTreeRow(
+            f"└─ {Path(pool_image_path).name} (sparse loop backing file; USED = on host disk)",
+            used_bytes=pool_image_on_disk_bytes,
+            free_bytes=max(pool_image_logical_bytes - pool_image_on_disk_bytes, 0),
+            max_bytes=pool_image_logical_bytes))
+    pool_space: dict[str, Any] = inspector_status.get("pool_space") or {}
+    pool_used_bytes: int | None = (int(pool_space.get("space_used_bytes") or 0)
+                                   if pool_space.get("available") else None)
+    pool_max_bytes: int | None = (int(pool_space.get("space_total_bytes") or 0)
+                                  if pool_space.get("available") else None)
+    rows.append(StorageTreeRow(
+        f"   └─ {storage_pool_driver} pool `{storage_pool_name}` (ALL VMs + cached images + snapshots)",
+        used_bytes=pool_used_bytes,
+        free_bytes=(pool_max_bytes - pool_used_bytes
+                    if pool_used_bytes is not None and pool_max_bytes is not None else None),
+        max_bytes=pool_max_bytes))
+    if storage_pool_driver == "btrfs":
+        btrfs_mountpoint: str = (inspector_status.get("mountpoint")
+                                 or f"{INCUS_VAR_DIR}/storage-pools/{storage_pool_name}")
+        chunk_usage: tuple[int, int, int] | None = btrfs_chunk_usage(btrfs_mountpoint)
+        rows.append(StorageTreeRow(
+            "      │  same pool, counted by chunk (USED = chunk-allocated)",
+            used_bytes=chunk_usage[0] if chunk_usage else None,
+            free_bytes=chunk_usage[1] if chunk_usage else None,
+            max_bytes=chunk_usage[2] if chunk_usage else None))
+    elif storage_pool_driver == "?":
+        rows.append(StorageTreeRow("      │  same pool, counted by chunk (pool driver unknown)"))
+    else:
+        rows.append(StorageTreeRow("      │  same pool, counted by chunk (btrfs only)",
+                                   not_applicable_columns=STORAGE_TREE_COLUMNS))
+    # A snapshot shares the pool's capacity: it has a size (USED - root-only) but no FREE /
+    # MAX / % of its own. None at all -> every column `-`.
+    vm_snapshot_count: int = int(snapshot_count) if snapshot_count.isdigit() else -1
+    rows.append(StorageTreeRow(
+        f"      ├─ snapshots of {name} ({snapshot_count if vm_snapshot_count >= 0 else '?'})",
+        not_applicable_columns=(STORAGE_TREE_COLUMNS if vm_snapshot_count == 0
+                                else ("FREE", "MAX", "%"))))
+    rows.append(StorageTreeRow(f"      └─ root.img of {name} (sparse raw disk image)",
+                               max_bytes=size_to_bytes(str(root_device.get("size", "")))))
+    guest_root_df: tuple[int, int, int] | None = (
+        guest_root_df_bytes(name) if status.upper() == "RUNNING" else None)
+    guest_root_label: str = f"         └─ / in {name} (guest fs, its own `df /`)"
+    if status.upper() != "RUNNING":
+        guest_root_label = f"         └─ / in {name} (guest fs; vm not running)"
+    rows.append(StorageTreeRow(
+        guest_root_label,
+        used_bytes=guest_root_df[0] if guest_root_df else None,
+        free_bytes=guest_root_df[1] if guest_root_df else None,
+        max_bytes=guest_root_df[2] if guest_root_df else None))
+    return rows
+
+
+def storage_tree_lines(rows: list[StorageTreeRow]) -> list[str]:
+    """The Storage group as aligned lines: a `Storage  USED FREE MAX %` header, one line per
+    row (label, then the four figures right-aligned), and a legend. % = USED / (USED + FREE) -
+    `df`'s own formula, so a `df`-sourced row matches `df`'s Use%, and a row whose FREE is
+    MAX - USED reads USED / MAX."""
+    label_width: int = max(len(row.label) for row in rows) + 2
+
+    def number_cells(row: StorageTreeRow) -> list[str]:
+        cells: list[str] = ["?" if num_bytes is None else human_size_like_df_h(num_bytes)
+                            for num_bytes in (row.used_bytes, row.free_bytes, row.max_bytes)]
+        if row.used_bytes is None or row.free_bytes is None or row.used_bytes + row.free_bytes == 0:
+            cells.append("?")
+        else:
+            cells.append(f"{round(row.used_bytes * 100 / (row.used_bytes + row.free_bytes))}%")
+        return ["-" if column_name in row.not_applicable_columns else cell
+                for column_name, cell in zip(STORAGE_TREE_COLUMNS, cells)]
+
+    lines: list[str] = [f"{'Storage':<{label_width + 2}}{'USED':>6}{'FREE':>7}{'MAX':>7}{'%':>6}"]
+    for row in rows:
+        used_cell, free_cell, max_cell, use_percent_cell = number_cells(row)
+        lines.append(f"  {row.label:<{label_width}}{used_cell:>6}{free_cell:>7}{max_cell:>7}"
+                     f"{use_percent_cell:>6}")
+    lines.append("  ? = exists, but ivm can't read it (needs root, VM not running, or a probe failed)")
+    lines.append("  - = none, or no such figure for that row (a snapshot shares the pool, so no FREE / MAX)")
+    lines.append("  % = USED / (USED + FREE), like `df`; sizes in powers of 1024, like `df -h`")
+    lines.append("  sparse files grow on write and shrink only via fstrim/discard")
+    return lines
+
+
 def cmd_info(name: str, root: Path) -> None:
     """`ivm info`: the TARGET VM's live state, GROUPED for readability -
     Basic (status/created/last-started/template/image/hw/snapshots/host-bound-dir/
@@ -3708,17 +3920,12 @@ def cmd_info(name: str, root: Path) -> None:
             print(mount_line)
     else:
         print("  (none)")
-    print("\nStorage")
-    for line in preview_storage_pool(root, dry_run=False):
+    # Storage: the nested layers from the host disk inward to the guest's `/`, each with
+    # USED / FREE / MAX / % (see info_storage_tree_rows). The guest `/` row is the SAME
+    # `df /` source as `ivm list`'s DISK column, so the two never drift.
+    print()
+    for line in storage_tree_lines(info_storage_tree_rows(root, name, status, root_device, snapshot_count)):
         print(line)
-    # This VM's OWN usage, distinct from the shared-pool figures above - the SAME
-    # guest_disk_used source as `ivm list`'s DISK column, so the two never drift.
-    if status.upper() == "RUNNING":
-        vm_disk_used_display: str = guest_disk_used(name) or "(unreadable - guest `df /` failed)"
-    else:
-        vm_disk_used_display = "(vm not running)"
-    print(f"  vm disk used:  {vm_disk_used_display}"
-          "  (this VM alone - guest `df /`, same figure as `ivm list` DISK)")
     # Usage: the template's `usage:` notes - the post-init how-to (`llm-key <key>`,
     # default account, where backups land) that `init` prints ONCE and is then
     # forgotten. Read LIVE from the template file (not stamped into VM config at init)
