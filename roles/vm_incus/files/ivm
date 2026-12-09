@@ -3590,9 +3590,11 @@ class StorageTreeRow(NamedTuple):
     """One row of `ivm info`'s Storage tree. A byte figure of None prints `?` (it exists, but
     ivm cannot read it); a column named in `not_applicable_columns` prints `-` (the concept
     does not exist for this row - e.g. a snapshot shares the pool's capacity, so it has no
-    FREE / MAX of its own)."""
+    FREE / MAX of its own). `note` = what the level IS, printed after `label` as `(note)` in
+    gray, so the eye reads the tree + figures first."""
 
     label: str
+    note: str = ""
     used_bytes: int | None = None
     free_bytes: int | None = None
     max_bytes: int | None = None
@@ -3685,29 +3687,30 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
         unavailable_reason: str = (f"pool `{storage_pool_name}` - the storage inspector covers `default` only"
                                    if storage_pool_name != "default"
                                    else "`incus_storage_pool.py` inspector failed or missing")
-        rows.append(StorageTreeRow(f"host fs (unknown - {unavailable_reason})"))
-        rows.append(StorageTreeRow("└─ pool .img (unknown)"))
+        rows.append(StorageTreeRow("host fs", note=f"unknown - {unavailable_reason}"))
+        rows.append(StorageTreeRow("└─ pool .img", note="unknown"))
     elif not pool_image_path:
-        rows.append(StorageTreeRow("host fs (n/a - the pool has no loop backing file)",
+        rows.append(StorageTreeRow("host fs", note="n/a - the pool has no loop backing file",
                                    not_applicable_columns=STORAGE_TREE_COLUMNS))
-        rows.append(StorageTreeRow(f"└─ pool .img (none - `{storage_pool_driver}` pool is not a loop file)",
+        rows.append(StorageTreeRow("└─ pool .img", note=f"none - `{storage_pool_driver}` pool is not a loop file",
                                    not_applicable_columns=STORAGE_TREE_COLUMNS))
     elif not pool_image_footprint.get("exists"):
-        rows.append(StorageTreeRow(f"host fs (unknown - can't stat {pool_image_path})"))
-        rows.append(StorageTreeRow(f"└─ {Path(pool_image_path).name} (sparse loop backing file; "
-                                   f"{pool_image_footprint.get('stat_error') or 'unreadable'})"))
+        rows.append(StorageTreeRow("host fs", note=f"unknown - can't stat {pool_image_path}"))
+        rows.append(StorageTreeRow(f"└─ {Path(pool_image_path).name}",
+                                   note=("sparse loop backing file; "
+                                         f"{pool_image_footprint.get('stat_error') or 'unreadable'}")))
     else:
         host_fs_mount_point: str = mount_point_containing(pool_image_path)
         host_fs_statvfs: os.statvfs_result = os.statvfs(host_fs_mount_point)
         rows.append(StorageTreeRow(
-            f"host fs {host_fs_mount_point} (holds {Path(pool_image_path).name})",
+            f"host fs {host_fs_mount_point}", note=f"holds {Path(pool_image_path).name}",
             used_bytes=(host_fs_statvfs.f_blocks - host_fs_statvfs.f_bfree) * host_fs_statvfs.f_frsize,
             free_bytes=host_fs_statvfs.f_bavail * host_fs_statvfs.f_frsize,
             max_bytes=host_fs_statvfs.f_blocks * host_fs_statvfs.f_frsize))
         pool_image_on_disk_bytes: int = int(pool_image_footprint.get("on_disk_bytes") or 0)
         pool_image_logical_bytes: int = int(pool_image_footprint.get("logical_bytes") or 0)
         rows.append(StorageTreeRow(
-            f"└─ {Path(pool_image_path).name} (sparse loop backing file; USED = on host disk)",
+            f"└─ {Path(pool_image_path).name}", note="sparse loop backing file; USED = on host disk",
             used_bytes=pool_image_on_disk_bytes,
             free_bytes=max(pool_image_logical_bytes - pool_image_on_disk_bytes, 0),
             max_bytes=pool_image_logical_bytes))
@@ -3717,7 +3720,7 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
     pool_max_bytes: int | None = (int(pool_space.get("space_total_bytes") or 0)
                                   if pool_space.get("available") else None)
     rows.append(StorageTreeRow(
-        f"   └─ {storage_pool_driver} pool `{storage_pool_name}` (ALL VMs + cached images + snapshots)",
+        f"   └─ {storage_pool_driver} pool `{storage_pool_name}`", note="ALL VMs + cached images + snapshots",
         used_bytes=pool_used_bytes,
         free_bytes=(pool_max_bytes - pool_used_bytes
                     if pool_used_bytes is not None and pool_max_bytes is not None else None),
@@ -3727,31 +3730,30 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
                                  or f"{INCUS_VAR_DIR}/storage-pools/{storage_pool_name}")
         chunk_usage: tuple[int, int, int] | None = btrfs_chunk_usage(btrfs_mountpoint)
         rows.append(StorageTreeRow(
-            "      │  same pool, counted by chunk (USED = chunk-allocated)",
+            "      │  same pool, counted by chunk", note="USED = chunk-allocated",
             used_bytes=chunk_usage[0] if chunk_usage else None,
             free_bytes=chunk_usage[1] if chunk_usage else None,
             max_bytes=chunk_usage[2] if chunk_usage else None))
     elif storage_pool_driver == "?":
-        rows.append(StorageTreeRow("      │  same pool, counted by chunk (pool driver unknown)"))
+        rows.append(StorageTreeRow("      │  same pool, counted by chunk", note="pool driver unknown"))
     else:
-        rows.append(StorageTreeRow("      │  same pool, counted by chunk (btrfs only)",
+        rows.append(StorageTreeRow("      │  same pool, counted by chunk", note="btrfs only",
                                    not_applicable_columns=STORAGE_TREE_COLUMNS))
     # A snapshot shares the pool's capacity: it has a size (USED - root-only) but no FREE /
-    # MAX / % of its own. None at all -> every column `-`.
+    # MAX / % of its own. None at all -> every column `-`. The count is a figure, not a
+    # note, so it stays in the (uncolored) label.
     vm_snapshot_count: int = int(snapshot_count) if snapshot_count.isdigit() else -1
     rows.append(StorageTreeRow(
-        f"      ├─ snapshots of {name} ({snapshot_count if vm_snapshot_count >= 0 else '?'})",
+        f"      ├─ snapshots of {name}: {snapshot_count if vm_snapshot_count >= 0 else '?'}",
         not_applicable_columns=(STORAGE_TREE_COLUMNS if vm_snapshot_count == 0
                                 else ("FREE", "MAX", "%"))))
-    rows.append(StorageTreeRow(f"      └─ root.img of {name} (sparse raw disk image)",
+    rows.append(StorageTreeRow(f"      └─ root.img of {name}", note="sparse raw disk image",
                                max_bytes=size_to_bytes(str(root_device.get("size", "")))))
     guest_root_df: tuple[int, int, int] | None = (
         guest_root_df_bytes(name) if status.upper() == "RUNNING" else None)
-    guest_root_label: str = f"         └─ / in {name} (guest fs, its own `df /`)"
-    if status.upper() != "RUNNING":
-        guest_root_label = f"         └─ / in {name} (guest fs; vm not running)"
     rows.append(StorageTreeRow(
-        guest_root_label,
+        f"         └─ / in {name}",
+        note="guest fs, its own `df /`" if status.upper() == "RUNNING" else "guest fs; vm not running",
         used_bytes=guest_root_df[0] if guest_root_df else None,
         free_bytes=guest_root_df[1] if guest_root_df else None,
         max_bytes=guest_root_df[2] if guest_root_df else None))
@@ -3760,10 +3762,14 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
 
 def storage_tree_lines(rows: list[StorageTreeRow]) -> list[str]:
     """The Storage group as aligned lines: a `Storage  USED FREE MAX %` header, one line per
-    row (label, then the four figures right-aligned), and a legend. % = USED / (USED + FREE) -
-    `df`'s own formula, so a `df`-sourced row matches `df`'s Use%, and a row whose FREE is
-    MAX - USED reads USED / MAX."""
-    label_width: int = max(len(row.label) for row in rows) + 2
+    row (label + gray `(note)`, then the four figures right-aligned), and a gray legend.
+    % = USED / (USED + FREE) - `df`'s own formula, so a `df`-sourced row matches `df`'s Use%,
+    and a row whose FREE is MAX - USED reads USED / MAX. Widths are measured on the PLAIN
+    text, so the gray escapes never shift the figure columns."""
+    def plain_label_text(row: StorageTreeRow) -> str:
+        return f"{row.label} ({row.note})" if row.note else row.label
+
+    label_width: int = max(len(plain_label_text(row)) for row in rows) + 2
 
     def number_cells(row: StorageTreeRow) -> list[str]:
         cells: list[str] = ["?" if num_bytes is None else human_size_like_df_h(num_bytes)
@@ -3778,12 +3784,17 @@ def storage_tree_lines(rows: list[StorageTreeRow]) -> list[str]:
     lines: list[str] = [f"{'Storage':<{label_width + 2}}{'USED':>6}{'FREE':>7}{'MAX':>7}{'%':>6}"]
     for row in rows:
         used_cell, free_cell, max_cell, use_percent_cell = number_cells(row)
-        lines.append(f"  {row.label:<{label_width}}{used_cell:>6}{free_cell:>7}{max_cell:>7}"
+        colored_label_text: str = (
+            f"{row.label} {colorize(f'({row.note})', ANSI_GRAY, stream=sys.stdout)}" if row.note else row.label)
+        label_padding: str = " " * (label_width - len(plain_label_text(row)))
+        lines.append(f"  {colored_label_text}{label_padding}{used_cell:>6}{free_cell:>7}{max_cell:>7}"
                      f"{use_percent_cell:>6}")
-    lines.append("  ? = exists, but ivm can't read it (needs root, VM not running, or a probe failed)")
-    lines.append("  - = none, or no such figure for that row (a snapshot shares the pool, so no FREE / MAX)")
-    lines.append("  % = USED / (USED + FREE), like `df`; sizes in powers of 1024, like `df -h`")
-    lines.append("  sparse files grow on write and shrink only via fstrim/discard")
+    for legend_line in (
+            "? = exists, but ivm can't read it (needs root, VM not running, or a probe failed)",
+            "- = none, or no such figure for that row (a snapshot shares the pool, so no FREE / MAX)",
+            "% = USED / (USED + FREE), like `df`; sizes in powers of 1024, like `df -h`",
+            "sparse files grow on write and shrink only via fstrim/discard"):
+        lines.append(f"  {colorize(legend_line, ANSI_GRAY, stream=sys.stdout)}")
     return lines
 
 
