@@ -1,6 +1,7 @@
 # Managed by Ansible (roles/vm_incus) - do not edit.
 # Samples each `user-<uid>` incus VM's root.img allocation for `ivm info` (incus keeps the
-# VM dirs root-only). Read-only, takes NO user input; root uid with NO capabilities.
+# VM dirs locked). Read-only, takes NO user input; root uid with ONE capability,
+# CAP_DAC_READ_SEARCH, and a minimal view of the file system.
 # Started every 5 min by ivm-storage-usage.timer; reports land in /run/ivm-storage-usage/.
 [Unit]
 Description=Sample incus VM root.img allocation for ivm info
@@ -29,16 +30,32 @@ IOSchedulingPriority=7
 # warnings / errors (`<4>` / `<3>`-prefixed by the collector, or a failed run) still show.
 LogLevelMax=notice
 
-# Sandbox: root uid, but no capabilities and a read-only view of the system.
-CapabilityBoundingSet=
+# Sandbox: root uid with ONE capability and a read-only, minimal view of the system.
+# CAP_DAC_READ_SEARCH = skip read / directory-search permission checks (no write, no chown,
+# nothing else). Needed because each VM start chowns the VM dir to incus's QEMU user
+# (`incus`, else `nobody`) at mode 0100, so a capability-less root cannot look inside:
+# lxc/incus internal/server/instance/drivers/driver_qemu.go `os.Chown(d.Path(), qemuUID, -1)`
+# + internal/server/storage/drivers/volume.go `os.FileMode(0o100)`. The collector only
+# O_PATH-opens + fstat-s root.img; it never reads file contents.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
+# Shrink what that capability could reach: /var shows ONLY the pool (systemd.exec(5)'s own
+# `TemporaryFileSystem=/var:ro` + `BindReadOnlyPaths=` pattern; `norbind` = the pool's own
+# btrfs mount, none of its child mounts), /tmp is an empty tmpfs (instead of PrivateTmp=),
+# homes are hidden, and /srv /mnt /media /opt + password, TLS-key, ssh-key and credential
+# files are covered by empty inodes (InaccessiblePaths=, `-` = skip a path this host lacks).
+# A relocated /var/lib/incus (symlink) is masked by a drop-in Ansible writes per host.
 ProtectHome=yes
-PrivateTmp=yes
+TemporaryFileSystem=/var:ro /tmp:ro
+BindReadOnlyPaths=-/var/lib/incus/storage-pools/default:/var/lib/incus/storage-pools/default:norbind
+InaccessiblePaths=-/srv -/mnt -/media -/opt -/run/incus
+InaccessiblePaths=-/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/ssh
+InaccessiblePaths=-/etc/ssl/private -/etc/pki/tls/private
+InaccessiblePaths=-/etc/credstore -/etc/credstore.encrypted -/run/credstore -/run/credstore.encrypted
 PrivateDevices=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=none
-InaccessiblePaths=-/var/lib/incus/unix.socket -/var/lib/incus/unix.socket.user -/run/incus
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

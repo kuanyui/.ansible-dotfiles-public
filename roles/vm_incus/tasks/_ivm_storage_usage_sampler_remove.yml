@@ -64,10 +64,25 @@
   loop:
     - /etc/systemd/system/ivm-storage-usage.timer
     - /etc/systemd/system/ivm-storage-usage.service
+    - /etc/systemd/system/ivm-storage-usage.service.d/10-mask-relocated-incus-state.conf
     - /etc/systemd/system/timers.target.wants/ivm-storage-usage.timer
     - /usr/local/libexec/ivm-storage-usage-collector
     - /run/ivm-storage-usage
   become: true
+
+# Only OUR drop-in was removed above; an administrator's own drop-ins stay, and so does the
+# dir holding them.
+- name: Remove `/etc/systemd/system/ivm-storage-usage.service.d/` only when it is empty
+  ansible.builtin.shell: |
+    set -eu
+    dropin_dir=/etc/systemd/system/ivm-storage-usage.service.d
+    if [ -d "$dropin_dir" ] && [ -z "$(ls -A "$dropin_dir")" ]; then
+      echo "+ rmdir $dropin_dir"
+      rmdir "$dropin_dir"
+    fi
+  become: true
+  register: _ivm_storage_usage_dropin_dir_removed
+  changed_when: "'+ rmdir' in _ivm_storage_usage_dropin_dir_removed.stdout"
 
 # Reload whenever PID 1 still has either unit loaded - also when the unit files were already
 # deleted by hand before this run (nothing removed above, yet a stale unit stays loaded).

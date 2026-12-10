@@ -757,6 +757,74 @@
   become: true
   when: _ivm_storage_usage_install | bool
 
+# The unit's `/var` overlay shows only the pool. If `/var/lib/incus` is a symlink to a place
+# outside /var (docs: "Move everything"), incus's REAL state dir (database, keys, other pools)
+# is outside that overlay and CAP_DAC_READ_SEARCH could read it: mask it in a per-host drop-in.
+# The pool stays visible: systemd resolves BindReadOnlyPaths= sources against the host tree.
+# Runs BEFORE the (capability-bearing) unit is copied: a failed probe leaves the old unit as is.
+# root: the relocated target may sit below root-only parents. Allow-list of path characters:
+# the path goes unquoted onto a drop-in line, and anything else (whitespace, quotes, `\`, `%`
+# unit specifiers, CR/LF, non-ASCII) could be misparsed or silently dropped by systemd
+# ("String is not UTF-8 clean, ignoring assignment"), leaving the state dir unmasked.
+- name: Probe the real path of `/var/lib/incus` (outside `/var` = relocated incus state the sampler must not see; only when `_ivm_storage_usage_install`)
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - |
+        import os
+        import re
+        import sys
+        incus_state_dir_real_path: bytes = os.path.realpath(b"/var/lib/incus")
+        if not os.path.isdir(incus_state_dir_real_path):
+            sys.exit(f"/var/lib/incus resolves to {incus_state_dir_real_path!r}: not an existing dir")
+        if not re.fullmatch(rb"/[A-Za-z0-9._/+@,:=~-]*", incus_state_dir_real_path):
+            sys.exit(f"/var/lib/incus resolves to {incus_state_dir_real_path!r}: the ivm-storage-usage sampler "
+                     f"needs a path of ASCII letters, digits and ._/+@,:=~- only (it is written into a systemd drop-in)")
+        sys.stdout.buffer.write(incus_state_dir_real_path + b"\n")
+  register: _incus_state_dir_real_path
+  changed_when: false
+  check_mode: false
+  become: true
+  when: _ivm_storage_usage_install | bool
+
+- name: Ensure the drop-in dir `/etc/systemd/system/ivm-storage-usage.service.d/` exists (only when `_ivm_storage_usage_install`)
+  ansible.builtin.file:
+    path: /etc/systemd/system/ivm-storage-usage.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: _ivm_storage_usage_install | bool
+
+# The drop-in records the layout AT INSTALL TIME - moving incus's state again needs a re-run
+# (docs "Move everything"). No `-` prefix, so a mask whose dir is gone makes the unit fail
+# (226/NAMESPACE) instead of starting quietly; systemd drops a mask nested in another mask
+# (e.g. below /srv), so that is a safety net, not a guarantee. Below /var or /tmp: no mask -
+# the unit already replaces both with an empty tmpfs, and a mask inside one finds no target
+# there and fails the unit with 226/NAMESPACE.
+- name: Write `/etc/systemd/system/ivm-storage-usage.service.d/10-mask-relocated-incus-state.conf` (masks `{{ _incus_state_dir_real_path.stdout | default('') }}` only when it is outside `/var` and `/tmp`; only when `_ivm_storage_usage_install`)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ivm-storage-usage.service.d/10-mask-relocated-incus-state.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (roles/vm_incus) - do not edit.
+      # Hides incus's real state dir from ivm-storage-usage.service when /var/lib/incus is a
+      # symlink to a place outside /var and /tmp, which the unit's tmpfs overlays do not cover.
+      [Service]
+      {% set incus_state_dir_real_path = _incus_state_dir_real_path.stdout %}
+      {% if not (incus_state_dir_real_path in ['/var', '/tmp'] or incus_state_dir_real_path.startswith('/var/') or incus_state_dir_real_path.startswith('/tmp/')) %}
+      InaccessiblePaths={{ incus_state_dir_real_path }}
+      {% else %}
+      # /var/lib/incus resolves inside /var or /tmp (empty tmpfs in this unit) - nothing to mask.
+      {% endif %}
+  become: true
+  when: _ivm_storage_usage_install | bool
+
 - name: Probe whether `/etc/systemd/system/ivm-storage-usage.timer` exists yet (`--check` writes no unit file, and `ansible.builtin.systemd` fails on a unit it cannot find; only when `_ivm_storage_usage_install`)
   ansible.builtin.stat:
     path: /etc/systemd/system/ivm-storage-usage.timer

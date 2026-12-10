@@ -13,9 +13,10 @@ Covers the host-level concerns - independent of any specific VM template: suppor
 - Adds `$USER` to the `incus` group (lower-privilege; the `incus` CLI auto-detects the user socket via `if !PathIsWritable(adminSocket) && PathIsWritable(userSocket) { ... }` in `client/connection.go`, and routes operations into a per-user project named `user-<UID>` for isolation). Removes legacy `incus-admin` membership from prior role versions (root-equivalent, no longer needed). Re-login (or `newgrp incus`) required for the new group to be active in any existing shell; the role hard-aborts on first-time add so this can't be missed silently.
 - Probes `/` filesystem type; warns about the `qcow2 + btrfs CoW` trap when defaulting to `dir` backend on a btrfs `/`.
 - Runs `incus admin init --preseed` exactly once (only if the `default` storage pool doesn't already exist).
-- On a btrfs `default` pool: installs the `ivm-storage-usage` sampler behind `ivm info`'s `root.img` USED (incus keeps VM dirs root-only):
+- On a btrfs `default` pool: installs the `ivm-storage-usage` sampler behind `ivm info`'s `root.img` USED (incus locks each VM dir: mode 0100, owned by its QEMU user `incus` / `nobody`):
   - `/usr/local/libexec/ivm-storage-usage-collector` + `/etc/systemd/system/ivm-storage-usage.{service,timer}`, every 5 min.
-  - Runs as root with NO capabilities, a read-only sandbox, no network; takes no user input; skipped (not failed) while the pool is not mounted.
+  - Runs as root with ONE capability, `CAP_DAC_READ_SEARCH` (skip read / directory-search permission checks; no write), read-only, no network; takes no user input; never reads file contents (`O_PATH` + `fstat`); skipped (not failed) while the pool is not mounted.
+  - Minimal view: `/var` shows only the pool; `/tmp` empty; `/home` `/srv` `/mnt` `/media` `/opt` + password / TLS-key / ssh-key / credential files hidden; a relocated `/var/lib/incus` (symlink outside `/var` and `/tmp`) masked by the drop-in `ivm-storage-usage.service.d/10-mask-relocated-incus-state.conf`.
   - `fstat`s each `user-<uid>` VM's `root.img` and writes `/run/ivm-storage-usage/<uid>.json`, readable by that uid only (POSIX ACL).
   - Needs `/usr/bin/python3` 3.9+ (like `ivm`); older (openSUSE Leap 15.x) or missing = not installed, with a WARNING; the rest of the host setup still runs.
   - Pool confirmed NOT btrfs = removed again (same steps as `vm_incus_uninstall_remove_storage_usage_sampler`).
@@ -160,13 +161,16 @@ incus storage delete default
 
 ## Move everything (image cache + pool + DB)
 
-One symlink, manual:
+One symlink, manual. Target path: ASCII letters, digits and `._/+@,:=~-` only (the `ivm-storage-usage` sampler writes it into a systemd drop-in; the install fails loudly otherwise).
 
 ```sh
+sudo systemctl disable --now ivm-storage-usage.timer   # if installed: off (also across a reboot) until its mask covers the new path
+sudo systemctl stop ivm-storage-usage.service
 sudo systemctl stop incus
 sudo mv /var/lib/incus /target/path/incus-state
 sudo ln -s /target/path/incus-state /var/lib/incus
 sudo systemctl start incus
+make vm-incus-install                                  # rewrites the sampler's mask drop-in, re-enables + starts its timer
 ```
 
 ## Inspecting (host-level)

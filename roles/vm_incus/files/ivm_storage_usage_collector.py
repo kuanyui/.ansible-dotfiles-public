@@ -1,9 +1,12 @@
 #!/usr/bin/python3 -I
 """Sample each incus VM's `root.img` allocation for `ivm info` - run as root ONLY by
-`ivm-storage-usage.service` (a systemd timer, every 5 min; sandboxed, NO capabilities).
+`ivm-storage-usage.service` (a systemd timer, every 5 min; sandboxed, its ONLY capability
+CAP_DAC_READ_SEARCH).
 
-Why root: incus keeps each VM dir root-only, so an unprivileged `incus`-group user cannot
-even `stat` their VM's `root.img`. Why safe: this takes NO user input. The pool dir and the
+Why root + CAP_DAC_READ_SEARCH: incus locks each VM dir (mode 0100, owned by its QEMU user
+`incus` / `nobody`), so neither an `incus`-group user nor a capability-less root can even
+`stat` a VM's `root.img`. Why safe: this takes NO user input and never reads file contents
+(O_PATH + fstat only). The pool dir and the
 report dir come from the unit's ExecStart (written by Ansible); the VM list comes from the
 pool's own `virtual-machines/` dir.
 
@@ -72,6 +75,11 @@ class PoolNotMounted(Exception):
     """The pool dir is not (or no longer) the btrfs mount - incus stopped or unmounting."""
 
 
+class PoolWithoutVmDir(PoolNotMounted):
+    """The pool dir looks mounted but has no `virtual-machines/` (incus creates it in every
+    pool): unmounted while this run started, or damaged storage - skipped WITH a warning."""
+
+
 class PoolRefused(RuntimeError):
     """The pool is mounted but must not be sampled (not btrfs, or `virtual-machines/` is a
     symlink / another mount) - logged as ONE error line, not a traceback."""
@@ -127,17 +135,26 @@ def open_pool_dir(pool_dir: str) -> int:
     """An fd of `pool_dir`, verified to be the ROOT of a btrfs mount: the PINNED fd's own path
     (/proc/self/fd/<fd>, no second lookup of `pool_dir`) is its mount's mount point. Raises
     PoolNotMounted when `pool_dir` is missing or not a mount root (incus stopped /
-    unmounting), PoolRefused when it is mounted but not btrfs (a misconfiguration)."""
+    unmounting), its PoolWithoutVmDir subclass when it has no `virtual-machines/`,
+    PoolRefused when it is mounted but not btrfs (a misconfiguration)."""
     try:
         pool_dir_fd: int = os.open(pool_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError as missing_error:
-        raise PoolNotMounted(pool_dir) from missing_error
+        raise PoolNotMounted(f"{pool_dir} does not exist") from missing_error
     try:
         with open("/proc/self/mountinfo", "rb") as mountinfo_file:
             pool_mount_point, pool_fstype = mounts_by_mount_id(mountinfo_file.read()).get(
                 mount_id_of_fd(pool_dir_fd), ("", ""))
         if pool_mount_point != os.readlink(f"/proc/self/fd/{pool_dir_fd}"):
-            raise PoolNotMounted(pool_dir)
+            raise PoolNotMounted(f"{pool_dir} is not mounted (incus stopped?)")
+        # The unit bind-mounts the pool dir into its namespace, so an EMPTY dir (pool unmounted
+        # right after the unit's ConditionPathIsMountPoint= passed) is a mount root here too.
+        # A real incus pool always has `virtual-machines/` (one of incus's base dirs).
+        try:
+            os.stat(INCUS_VM_DIR_NAME, dir_fd=pool_dir_fd, follow_symlinks=False)
+        except FileNotFoundError as missing_error:
+            raise PoolWithoutVmDir(f"{pool_dir} has no {INCUS_VM_DIR_NAME}/ - unmounted while this run "
+                                   f"started, or incomplete incus storage") from missing_error
         if pool_fstype != "btrfs":
             raise PoolRefused(f"{pool_dir} is a {pool_fstype} mount, not btrfs")
     except BaseException:
@@ -200,14 +217,14 @@ def uid_of_user_project(incus_project: str) -> int | None:
 
 def sample_user_project_vms(pool_dir_fd: int) -> dict[int, dict[str, dict[str, Any]]]:
     """uid -> {vm_name -> sample} for every `user-<uid>_<vm>` dir below the pool.
-    No `virtual-machines/` yet = no VMs; a symlinked one or one on another mount = PoolRefused
-    (never followed / crossed)."""
+    `virtual-machines/` gone (pool unmounted mid-run) = PoolNotMounted, so no report is
+    wiped; a symlinked one or one on another mount = PoolRefused (never followed / crossed)."""
     pool_mount_id: int = mount_id_of_fd(pool_dir_fd)
     try:
         vm_dirs_fd: int = open_component_on_mount(pool_dir_fd, INCUS_VM_DIR_NAME, os.O_RDONLY | os.O_DIRECTORY,
                                                   pool_mount_id)
-    except FileNotFoundError:
-        return {}
+    except FileNotFoundError as missing_error:
+        raise PoolNotMounted(f"{INCUS_VM_DIR_NAME}/ vanished mid-run (pool unmounted?)") from missing_error
     except OSError as open_error:
         if open_error.errno in (errno.EXDEV, errno.ELOOP, errno.ENOTDIR):
             raise PoolRefused(f"{INCUS_VM_DIR_NAME}/ is a symlink or another mount - nothing sampled") from open_error
@@ -278,13 +295,17 @@ def main() -> None:
     parsed_args: argparse.Namespace = argument_parser.parse_args()
     try:
         pool_dir_fd: int = open_pool_dir(os.path.normpath(parsed_args.pool_dir))
-    except PoolNotMounted:
-        print(f"skipped: {parsed_args.pool_dir} is not mounted (incus stopped?) - reports kept as they are")
+        try:
+            samples_by_uid: dict[int, dict[str, dict[str, Any]]] = sample_user_project_vms(pool_dir_fd)
+        finally:
+            os.close(pool_dir_fd)
+    except PoolWithoutVmDir as without_vm_dir_error:
+        print(f"{journal_priority_prefix(4)}WARNING: skipped: {without_vm_dir_error} - reports kept as they are",
+              file=sys.stderr)
         return
-    try:
-        samples_by_uid: dict[int, dict[str, dict[str, Any]]] = sample_user_project_vms(pool_dir_fd)
-    finally:
-        os.close(pool_dir_fd)
+    except PoolNotMounted as not_mounted_error:
+        print(f"skipped: {not_mounted_error} - reports kept as they are")
+        return
     publish_reports(parsed_args.report_dir, samples_by_uid, int(time.time()))
     vm_count: int = sum(len(vm_samples) for vm_samples in samples_by_uid.values())
     print(f"sampled {vm_count} VM root disk(s) for {len(samples_by_uid)} `user-<uid>` project(s) "
