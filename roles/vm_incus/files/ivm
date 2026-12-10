@@ -214,6 +214,7 @@ DISTRO_TO_ANSIBLE_OS_FAMILY: dict[str, str] = {
 ANSI_BOLD_CYAN: str = "\033[1;36m"
 ANSI_GREEN: str = "\033[32m"
 ANSI_YELLOW: str = "\033[33m"
+ANSI_MAGENTA: str = "\033[35m"
 ANSI_RED: str = "\033[31m"
 ANSI_GRAY: str = "\033[90m"
 ANSI_BLUE: str = "\033[34m"
@@ -3538,11 +3539,16 @@ def cmd_unexpose(name: str, *, port_spec: str | None, remove_all: bool, assume_y
           file=sys.stderr)
 
 
-def _mount_ls_lines(disk_devices: dict[str, Any]) -> list[str]:
+def _mount_ls_lines(disk_devices: dict[str, Any], *, stream: TextIO | None = None) -> list[str]:
     """Render a VM's virtio-fs mounts + shadow masks as display lines - shared by
     `ivm mount ls` and `ivm info` so the two never drift. `disk_devices` = the VM's disk
     devices EXCLUDING `root` (the ivm_mount_* shares + ivm_shadow_* / *_shadow_* masks).
-    Returns [] when there are none."""
+    Pass a stream to enable terminal colors. Returns [] when there are none."""
+    def colorize_mount_value(value: str, ansi_color: str) -> str:
+        if stream is None or value in ("", "?"):
+            return value
+        return colorize(value, ansi_color, stream=stream)
+
     base_mounts: dict[str, Any] = {n: d for n, d in disk_devices.items() if "_shadow_" not in n}
     # Standalone masks from `ivm mount shadow` (ivm_shadow_<N>), not tied to a base mount.
     standalone_shadows: dict[str, Any] = {
@@ -3550,14 +3556,20 @@ def _mount_ls_lines(disk_devices: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     for mount_name, mount_device in sorted(base_mounts.items()):
         ro_tag: str = "  [ro]" if str(mount_device.get("readonly", "")).lower() == "true" else ""
-        lines.append(f"  {mount_name:20} {mount_device.get('source', '?')} -> "
-                     f"{mount_device.get('path', '?')}{ro_tag}")
+        host_path: str = colorize_mount_value(str(mount_device.get("source", "?")), ANSI_GREEN)
+        guest_path: str = colorize_mount_value(str(mount_device.get("path", "?")), ANSI_YELLOW)
+        lines.append(f"  {mount_name:20} {host_path} -> {guest_path}{ro_tag}")
         for shadow_name in sorted(disk_devices):
             if shadow_name.startswith(f"{mount_name}_shadow_"):
-                lines.append(f"      masked: {disk_devices[shadow_name].get('path') or '?'}  ({shadow_name})")
-    for shadow_name in sorted(standalone_shadows):
-        lines.append(f"  {shadow_name:20} masked (empty ro): "
-                     f"{standalone_shadows[shadow_name].get('path') or '?'}")
+                masked_path: str = colorize_mount_value(
+                    str(disk_devices[shadow_name].get("path") or "?"), ANSI_MAGENTA)
+                mask_id: str = colorize_mount_value(shadow_name, ANSI_YELLOW)
+                lines.append(f"      masked: {masked_path}  ({mask_id})")
+    for shadow_name, shadow_device in sorted(standalone_shadows.items()):
+        standalone_mask_id: str = colorize_mount_value(shadow_name, ANSI_YELLOW)
+        mask_id_padding: str = " " * max(0, 20 - len(shadow_name))
+        standalone_masked_path: str = colorize_mount_value(str(shadow_device.get("path") or "?"), ANSI_MAGENTA)
+        lines.append(f"  {standalone_mask_id}{mask_id_padding} masked (empty ro): {standalone_masked_path}")
     return lines
 
 
@@ -4050,13 +4062,12 @@ def cmd_info(name: str, root: Path) -> None:
                   f" -> guest {colorize(forward_guest_endpoint, HIGHLIGHT_COLOR, stream=sys.stdout)}")
     else:
         field("forwards", "(none; `ivm expose <port>` to add)")
-    # Mounts: full virtio-fs detail (device name, [ro], shadow masks) - SAME rendering as
-    # `ivm mount ls`, shared via _mount_ls_lines so info and mount-ls never drift.
+    # Mounts: full virtio-fs detail (device name, [ro], shadow masks), with terminal colors.
     print("\nMounts")
     info_disk_devices: dict[str, Any] = {
         n: d for n, d in devices.items()
         if isinstance(d, dict) and d.get("type") == "disk" and n != "root"}
-    mount_lines: list[str] = _mount_ls_lines(info_disk_devices)
+    mount_lines: list[str] = _mount_ls_lines(info_disk_devices, stream=sys.stdout)
     if mount_lines:
         for mount_line in mount_lines:
             print(mount_line)
