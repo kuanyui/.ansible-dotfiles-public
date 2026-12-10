@@ -617,6 +617,7 @@
   register: _incus_pool_show_post_init
   changed_when: false
   failed_when: false
+  check_mode: false  # read-only; `--check` must see the real pool to predict the tasks below
   become: true
 
 - name: Set `_incus_pool_real_source` (the `default` pool's actual `config.source`, or empty when no pool is readable) - drives the boot-mount-wait drop-in below
@@ -674,6 +675,138 @@
     daemon_reload: true
   become: true
   when: (_incus_pool_mount_wait_dropin is changed) or (_incus_pool_mount_wait_dropin_absent is changed)
+
+# ---------- `ivm info` root.img usage: sandboxed root sampler (btrfs `default` pool only) ----------
+# incus keeps each VM dir root-only, so `ivm info` (unprivileged) cannot `stat` a VM's
+# root.img. A root timer samples it every 5 min taking NO user input, and publishes per-user
+# reports `/run/ivm-storage-usage/<uid>.json` (root-owned, read ACL for that uid only) - see
+# files/ivm_storage_usage_collector.py + files/systemd/. The collector is root-owned under
+# /usr/local/libexec: root runs it, so it must never live in a user-writable path.
+# Reverse: `vm_incus_uninstall_remove_storage_usage_sampler` (tasks/incus_host_uninstall.yml).
+# Driver unknown (probe failed) -> touch nothing, say so. Confirmed non-btrfs -> remove it.
+- name: Set `_incus_pool_real_driver` (the `default` pool's actual `driver`; empty when `incus storage show default` failed) - gates the `ivm-storage-usage` sampler below
+  ansible.builtin.set_fact:
+    _incus_pool_real_driver: >-
+      {{ ((_incus_pool_show_post_init.stdout | default('') | from_yaml | default({}, true)).driver | default('', true))
+         if (_incus_pool_show_post_init.rc | default(1)) == 0 else '' }}
+
+- name: "WARNING when `_incus_pool_real_driver` is empty: the `default` pool's driver is unknown, so the `ivm-storage-usage` sampler is neither installed nor removed this run"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: could not read the `default` pool's driver from `incus storage show default`
+      (rc={{ _incus_pool_show_post_init.rc | default('?') }}: {{ _incus_pool_show_post_init.stderr | default('') | trim }}).
+      The `ivm-storage-usage` sampler is left as it is; `ivm info` root.img USED may show `?`.
+  when: _incus_pool_real_driver | length == 0
+
+- name: Remove the `ivm-storage-usage` sampler when `_incus_pool_real_driver` is a confirmed non-`btrfs` driver (`tasks/_ivm_storage_usage_sampler_remove.yml`; a clean host is a no-op)
+  ansible.builtin.include_tasks: _ivm_storage_usage_sampler_remove.yml
+  when:
+    - _incus_pool_real_driver | length > 0
+    - _incus_pool_real_driver != 'btrfs'
+
+# The unit runs `/usr/bin/python3`; on an older one (openSUSE Leap 15.x ships 3.6) or none at
+# all the timer would fail every 5 min. `ivm` itself needs 3.9+ (`dict[str, Any]` evaluated at
+# startup), so such a host cannot use `ivm` either: skip the sampler with a WARNING instead of
+# aborting the rest of the host setup.
+- name: Probe the `/usr/bin/python3` version the collector runs under (only when `_incus_pool_real_driver` is `btrfs`; a missing / failing interpreter is reported below, not fatal)
+  ansible.builtin.command:
+    argv: [/usr/bin/python3, -I, -c, "import sys; print('%d.%d' % sys.version_info[:2])"]
+  register: _ivm_storage_usage_python_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: _incus_pool_real_driver == 'btrfs'
+
+- name: Set `_ivm_storage_usage_install` (true when `_incus_pool_real_driver` is `btrfs` AND `/usr/bin/python3` runs and is 3.9+) - gates every sampler install task below
+  ansible.builtin.set_fact:
+    _ivm_storage_usage_install: >-
+      {{ _incus_pool_real_driver == 'btrfs'
+         and (_ivm_storage_usage_python_version.rc | default(1)) == 0
+         and ((_ivm_storage_usage_python_version.stdout | default('', true) | trim | default('0.0', true)) is version('3.9', '>=')) }}
+
+- name: "WARNING when `/usr/bin/python3` is missing, fails or is older than 3.9: the `ivm-storage-usage` sampler is NOT installed"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: `/usr/bin/python3` {{ ('is ' + (_ivm_storage_usage_python_version.stdout | trim))
+      if (_ivm_storage_usage_python_version.rc | default(1)) == 0
+      else ('failed (rc=' + (_ivm_storage_usage_python_version.rc | default('?') | string) + ': '
+      + (_ivm_storage_usage_python_version.msg | default(_ivm_storage_usage_python_version.stderr | default('')) | trim) + ')') }};
+      the `ivm-storage-usage` collector (like `ivm` itself) needs Python 3.9+. The sampler is NOT installed;
+      `ivm info` root.img USED will show `?`.
+  when:
+    - _incus_pool_real_driver == 'btrfs'
+    - not (_ivm_storage_usage_install | bool)
+
+- name: Ensure `/usr/local/libexec/` exists, root-owned (only when `_ivm_storage_usage_install`; Debian does not ship it)
+  ansible.builtin.file:
+    path: /usr/local/libexec
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: _ivm_storage_usage_install | bool
+
+- name: Install the root.img usage collector to `/usr/local/libexec/ivm-storage-usage-collector` (root-owned 0755; only when `_ivm_storage_usage_install`)
+  ansible.builtin.copy:
+    src: ivm_storage_usage_collector.py
+    dest: /usr/local/libexec/ivm-storage-usage-collector
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: _ivm_storage_usage_install | bool
+
+- name: Probe whether `/etc/systemd/system/ivm-storage-usage.timer` exists yet (`--check` writes no unit file, and `ansible.builtin.systemd` fails on a unit it cannot find; only when `_ivm_storage_usage_install`)
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ivm-storage-usage.timer
+  register: _ivm_storage_usage_timer_unit_file
+  when: _ivm_storage_usage_install | bool
+
+- name: Install `/etc/systemd/system/{{ item }}` (sandboxed root sampler, every 5 min; only when `_ivm_storage_usage_install`)
+  ansible.builtin.copy:
+    src: "systemd/{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - ivm-storage-usage.service
+    - ivm-storage-usage.timer
+  become: true
+  when: _ivm_storage_usage_install | bool
+
+# `daemon_reload` on EVERY run, not only when a unit file changed now: a run interrupted after
+# copying the units would otherwise leave PID 1 on the old unit config for good. A reload
+# restarts nothing, and the module does not report it as a change.
+- name: "`systemctl daemon-reload`, then enable + start `ivm-storage-usage.timer` (only when `_ivm_storage_usage_install`)"
+  ansible.builtin.systemd:
+    name: ivm-storage-usage.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+  when:
+    - _ivm_storage_usage_install | bool
+    - not ansible_check_mode or _ivm_storage_usage_timer_unit_file.stat.exists
+
+- name: "`--check` with no `ivm-storage-usage.timer` installed yet: say what a real run would do instead of asking `ansible.builtin.systemd` about a missing unit"
+  ansible.builtin.debug:
+    msg: "a real run would: systemctl daemon-reload; systemctl enable --now ivm-storage-usage.timer; systemctl start ivm-storage-usage.service"
+  when:
+    - _ivm_storage_usage_install | bool
+    - ansible_check_mode
+    - not _ivm_storage_usage_timer_unit_file.stat.exists
+
+# Run once now so `ivm info` has a figure right away instead of after the next 5-min tick.
+# `systemctl start` waits for a oneshot to finish: a collector error FAILS this task loudly.
+# Pool not mounted -> the unit's ConditionPathIsMountPoint= skips the run (exit 0, no report).
+- name: Run `systemctl start ivm-storage-usage.service` once now (first `/run/ivm-storage-usage/<uid>.json` reports; only when `_ivm_storage_usage_install`)
+  ansible.builtin.command:
+    cmd: systemctl start ivm-storage-usage.service
+  become: true
+  changed_when: false
+  when: _ivm_storage_usage_install | bool
 
 # ---------- Per-user networking: route `user-<uid>` VMs through the standard incusbr0 ----------
 # Unprivileged `incus`-group users get a per-user restricted project `user-<uid>`

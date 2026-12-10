@@ -3691,6 +3691,61 @@ def mount_point_containing(host_path: str) -> str:
     return candidate_dir
 
 
+# Per-uid root.img reports from the sandboxed root `ivm-storage-usage.timer` (every 5 min;
+# installed by `make vm-incus-install` - files/ivm_storage_usage_collector.py). Older than
+# 3 runs = stale: the timer stopped, so the figure is not shown as current.
+STORAGE_USAGE_REPORT_DIR: str = "/run/ivm-storage-usage"
+STORAGE_USAGE_REPORT_MAX_AGE_SECONDS: int = 15 * 60
+STORAGE_USAGE_REPORT_SCHEMA_VERSION: int = 1
+STORAGE_USAGE_REPORT_POOL_NAME: str = "default"
+
+
+def root_disk_allocated_bytes_from_report(name: str, storage_pool_name: str) -> tuple[int | None, str]:
+    """(allocated bytes of VM `name`'s root.img, why-or-when note) from this uid's report.
+    The bytes are None - the note then says why - when the VM is outside this uid's
+    `user-<uid>` project or the `default` pool (the only ones reported), there is no / an
+    unreadable / a malformed / a stale report, or the VM is not sampled yet / its sample failed."""
+    uid_project: str = f"user-{os.getuid()}"
+    if storage_pool_name != STORAGE_USAGE_REPORT_POOL_NAME:
+        return None, f"USED: the usage report covers pool `{STORAGE_USAGE_REPORT_POOL_NAME}` only"
+    if current_incus_project_prefix() != f"{uid_project}_":
+        return None, f"USED: the usage report covers `{uid_project}` VMs only"
+    report_path: Path = Path(STORAGE_USAGE_REPORT_DIR) / f"{os.getuid()}.json"
+    try:
+        usage_report: Any = json.loads(report_path.read_text())
+    except FileNotFoundError:
+        return None, "USED: no usage report - run `make vm-incus-install`"
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None, "USED: usage report is not valid JSON"
+    except OSError as report_error:
+        return None, f"USED: usage report unreadable - {report_error.strerror}"
+    if not (isinstance(usage_report, dict)
+            and type(usage_report.get("schema")) is int
+            and usage_report["schema"] == STORAGE_USAGE_REPORT_SCHEMA_VERSION
+            and usage_report.get("incus_project") == uid_project
+            and type(usage_report.get("sampled_at")) is int
+            and usage_report["sampled_at"] > 0
+            and isinstance(usage_report.get("vms"), dict)):
+        return None, "USED: usage report has an unexpected format"
+    # The clock was set back - or a timestamp so large `localtime()` could not format it.
+    if usage_report["sampled_at"] > time.time() + 60:
+        return None, "USED: usage report timestamp is in the future - clock changed?"
+    sampled_at_text: str = time.strftime("%H:%M", time.localtime(usage_report["sampled_at"]))
+    if time.time() - usage_report["sampled_at"] > STORAGE_USAGE_REPORT_MAX_AGE_SECONDS:
+        return None, f"USED: usage report stale, as of {sampled_at_text}"
+    vm_sample: Any = usage_report["vms"].get(name)
+    if vm_sample is None:
+        return None, "USED: not sampled yet - next run within 5 min"
+    if not isinstance(vm_sample, dict):
+        return None, "USED: usage report has an unexpected format"
+    allocated_bytes: Any = vm_sample.get("allocated_bytes")
+    if allocated_bytes is None:
+        return None, f"USED: sampling failed - {vm_sample.get('error') or 'unknown error'}"
+    if type(allocated_bytes) is not int or allocated_bytes < 0:
+        return None, "USED: usage report has an unexpected format"
+    return allocated_bytes, f"as of {sampled_at_text}"
+
+
 def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict[str, Any],
                            snapshot_count: str) -> list[StorageTreeRow | StorageTreeTextLine]:
     """`ivm info`'s Storage tree, OUTERMOST level first - each row lives INSIDE the one above:
@@ -3805,9 +3860,17 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
         f"      ├─ snapshots of {vm_name_text}: {snapshot_count if vm_snapshot_count >= 0 else '?'}",
         not_applicable_columns=(STORAGE_TREE_COLUMNS if vm_snapshot_count == 0
                                 else ("FREE", "MAX", "%"))))
-    rows.append(StorageTreeRow(f"      └─ {sparse_file_text('root.img')} of {vm_name_text}",
-                               note=f"{sparse_word} raw disk image",
-                               max_bytes=size_to_bytes(str(root_device.get("size", "")))))
+    root_disk_max_bytes: int | None = size_to_bytes(str(root_device.get("size", "")))
+    root_disk_allocated_bytes, root_disk_usage_note = root_disk_allocated_bytes_from_report(name, storage_pool_name)
+    rows.append(StorageTreeRow(
+        f"      └─ {sparse_file_text('root.img')} of {vm_name_text}",
+        note=(f"{sparse_word} raw disk image; "
+              + (f"USED = {colorize('actually occupied', ANSI_BRIGHT_WHITE, stream=sys.stdout)}, "
+                 f"{root_disk_usage_note}" if root_disk_allocated_bytes is not None else root_disk_usage_note)),
+        used_bytes=root_disk_allocated_bytes,
+        free_bytes=(max(root_disk_max_bytes - root_disk_allocated_bytes, 0)
+                    if root_disk_allocated_bytes is not None and root_disk_max_bytes is not None else None),
+        max_bytes=root_disk_max_bytes))
     guest_root_df: tuple[int, int, int] | None = (
         guest_root_df_bytes(name) if status.upper() == "RUNNING" else None)
     rows.append(StorageTreeRow(
@@ -3858,6 +3921,8 @@ def storage_tree_lines(rows: list[StorageTreeRow | StorageTreeTextLine]) -> list
             "- = none, or no such figure for that row (a snapshot shares the pool, so no FREE / MAX)",
             "% = USED / (USED + FREE), like `df`; sizes in powers of 1024, like `df -h`",
             "allocated / unallocated / used / free (estimated) = `btrfs filesystem usage` Overall, as-is",
+            "root.img USED = its `st_blocks`, sampled every 5 min by root's `ivm-storage-usage.timer`; "
+            "includes extents shared with its base image / snapshots",
             f"{colorize('sparse', SPARSE_FILE_COLOR, stream=sys.stdout)} files grow on write "
             "and shrink only via fstrim/discard"):
         lines.append(f"  {colorize(legend_line, ANSI_GRAY, stream=sys.stdout)}")

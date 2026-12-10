@@ -1,0 +1,87 @@
+---
+# Remove the `ivm info` root.img usage sampler: everything incus_host_install.yml's "sandboxed
+# root sampler" section created. Included by:
+#   - incus_host_uninstall.yml Step 4b (`vm_incus_uninstall_remove_storage_usage_sampler`);
+#   - incus_host_install.yml when the `default` pool is confirmed NOT btrfs (a sampler left
+#     from an earlier btrfs pool would only skip or fail every 5 min).
+# Decisions use systemd's OWN state (`systemctl show`), not whether a unit file exists: a unit
+# file deleted by hand can still be loaded, running or failed in PID 1. Every step guards
+# itself, so a partial state is cleaned in one run and a clean host is a no-op.
+
+# Timer first, so it cannot start the service again mid-teardown. `stop` whenever the unit is
+# still LOADED, not only when active: an inactive service can have a start job queued (e.g.
+# behind incus.service at boot) that would otherwise run after its files are gone. systemd
+# REFUSES `stop` ("not loaded") for an inactive unit whose LoadState is not-found / error /
+# bad-setting - skipped up front, and re-checked when a oneshot finishes between query and
+# stop. `reset-failed` last: without unit files a failed unit lingers in `systemctl --failed`.
+# Each query is assigned first, so a failing `systemctl show` aborts here (`set -e`) instead
+# of reading as "nothing to do" and letting the files be deleted under a live unit.
+- name: "`systemctl disable` / `stop` / `reset-failed` `ivm-storage-usage.timer` then `ivm-storage-usage.service`, each only when `systemctl show` reports it `enabled` / loaded or running / `failed`"
+  ansible.builtin.shell: |
+    set -eu
+    run() { echo "+ $*"; "$@"; }
+    # Queries only ever run as plain commands: `set -e` is off inside an `if` condition,
+    # including any function called from one.
+    query_unit_states() {
+      load_state=$(systemctl show --property=LoadState --value "$1")
+      active_state=$(systemctl show --property=ActiveState --value "$1")
+    }
+    states_are_unloaded_and_inactive() {
+      case "$load_state" in
+        not-found|error|bad-setting) [ "$active_state" = inactive ] || [ "$active_state" = failed ] ;;
+        *) return 1 ;;
+      esac
+    }
+    for sampler_unit in ivm-storage-usage.timer ivm-storage-usage.service; do
+      unit_file_state=$(systemctl show --property=UnitFileState --value "$sampler_unit")
+      if [ "$unit_file_state" = enabled ]; then
+        run systemctl disable "$sampler_unit"
+      fi
+      query_unit_states "$sampler_unit"
+      if ! states_are_unloaded_and_inactive; then
+        echo "+ systemctl stop $sampler_unit"
+        if ! systemctl stop "$sampler_unit"; then
+          query_unit_states "$sampler_unit"
+          states_are_unloaded_and_inactive  # refused for any other reason -> `set -e` aborts here
+          echo "(refused only because $sampler_unit finished meanwhile and is no longer loaded - nothing to stop)"
+        fi
+      fi
+      active_state=$(systemctl show --property=ActiveState --value "$sampler_unit")
+      if [ "$active_state" = failed ]; then
+        run systemctl reset-failed "$sampler_unit"
+      fi
+    done
+  become: true
+  register: _ivm_storage_usage_units_stopped
+  changed_when: "'+ systemctl' in _ivm_storage_usage_units_stopped.stdout"
+
+# `/usr/local/libexec/` itself stays (a standard dir). The enable symlink is listed too: it
+# dangles (and `systemctl disable` cannot see it) when the unit file was deleted by hand.
+- name: Remove `{{ item }}`
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/ivm-storage-usage.timer
+    - /etc/systemd/system/ivm-storage-usage.service
+    - /etc/systemd/system/timers.target.wants/ivm-storage-usage.timer
+    - /usr/local/libexec/ivm-storage-usage-collector
+    - /run/ivm-storage-usage
+  become: true
+
+# Reload whenever PID 1 still has either unit loaded - also when the unit files were already
+# deleted by hand before this run (nothing removed above, yet a stale unit stays loaded).
+- name: "`systemctl daemon-reload` while `systemctl show` still reports `ivm-storage-usage.timer` / `.service` loaded (`LoadState` not `not-found`)"
+  ansible.builtin.shell: |
+    set -eu
+    for sampler_unit in ivm-storage-usage.timer ivm-storage-usage.service; do
+      load_state=$(systemctl show --property=LoadState --value "$sampler_unit")
+      if [ "$load_state" != not-found ]; then
+        echo "+ systemctl daemon-reload"
+        systemctl daemon-reload
+        break
+      fi
+    done
+  become: true
+  register: _ivm_storage_usage_daemon_reloaded
+  changed_when: "'+ systemctl' in _ivm_storage_usage_daemon_reloaded.stdout"

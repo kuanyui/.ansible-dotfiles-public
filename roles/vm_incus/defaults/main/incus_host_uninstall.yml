@@ -23,6 +23,7 @@
 #     -e vm_incus_uninstall_delete_autocreated_user_projects=true \
 #     -e vm_incus_uninstall_delete_incusbr0_network=true \
 #     -e vm_incus_uninstall_delete_default_storage_pool=true \
+#     -e vm_incus_uninstall_remove_storage_usage_sampler=true \
 #     -e vm_incus_uninstall_disable_incus_daemon_and_socket=true \
 #     -e vm_incus_uninstall_revert_firewalld_incusbr0_zone=true \
 #     -e vm_incus_uninstall_remove_user_from_incus_group=true
@@ -75,6 +76,13 @@ vm_incus_uninstall_delete_incusbr0_network: false
 # Fails unless nothing references it: see DEPENDENCY above (enable
 # `delete_all_instances` + `delete_autocreated_user_projects`).
 vm_incus_uninstall_delete_default_storage_pool: false
+
+# Reverse of install's `ivm-storage-usage` sampler (the sandboxed root timer behind
+# `ivm info`'s root.img USED). Stops + disables `ivm-storage-usage.timer`, clears its
+# failed state, removes both unit files, the collector
+# `/usr/local/libexec/ivm-storage-usage-collector`, and `/run/ivm-storage-usage/`.
+# Non-destructive (no VM data); afterwards `ivm info` shows root.img USED as `?`.
+vm_incus_uninstall_remove_storage_usage_sampler: false
 
 # Confirmation gate (tasks/incus_host_uninstall.yml, Step 0). When ANY toggle
 # above is on, the teardown prints what it will do + the equivalent copy-paste

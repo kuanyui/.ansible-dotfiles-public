@@ -13,6 +13,12 @@ Covers the host-level concerns - independent of any specific VM template: suppor
 - Adds `$USER` to the `incus` group (lower-privilege; the `incus` CLI auto-detects the user socket via `if !PathIsWritable(adminSocket) && PathIsWritable(userSocket) { ... }` in `client/connection.go`, and routes operations into a per-user project named `user-<UID>` for isolation). Removes legacy `incus-admin` membership from prior role versions (root-equivalent, no longer needed). Re-login (or `newgrp incus`) required for the new group to be active in any existing shell; the role hard-aborts on first-time add so this can't be missed silently.
 - Probes `/` filesystem type; warns about the `qcow2 + btrfs CoW` trap when defaulting to `dir` backend on a btrfs `/`.
 - Runs `incus admin init --preseed` exactly once (only if the `default` storage pool doesn't already exist).
+- On a btrfs `default` pool: installs the `ivm-storage-usage` sampler behind `ivm info`'s `root.img` USED (incus keeps VM dirs root-only):
+  - `/usr/local/libexec/ivm-storage-usage-collector` + `/etc/systemd/system/ivm-storage-usage.{service,timer}`, every 5 min.
+  - Runs as root with NO capabilities, a read-only sandbox, no network; takes no user input; skipped (not failed) while the pool is not mounted.
+  - `fstat`s each `user-<uid>` VM's `root.img` and writes `/run/ivm-storage-usage/<uid>.json`, readable by that uid only (POSIX ACL).
+  - Needs `/usr/bin/python3` 3.9+ (like `ivm`); older (openSUSE Leap 15.x) or missing = not installed, with a WARNING; the rest of the host setup still runs.
+  - Pool confirmed NOT btrfs = removed again (same steps as `vm_incus_uninstall_remove_storage_usage_sampler`).
 - On firewalld hosts (Fedora / openSUSE): moves the `incusbr0` bridge into the `trusted` zone (only if not already there). Without this, the default `public` zone DROPs DHCP and VMs never get an IPv4 lease - see [Q&A](#firewalld-hosts-vms-get-an-ipv6-address-but-no-ipv4-apt-fails-with-temporary-failure-resolving). Skipped on non-firewalld hosts (Debian + bare nftables).
 
 All steps gated on no-`become` probes - on a fully-set-up host this whole role is a no-op that doesn't even prompt for sudo.
@@ -197,12 +203,13 @@ For deleting a specific VM, use `ivm delete` (from the VM's dir) or `incus delet
 | `delete_autocreated_user_projects` | incus-user's `user-*` projects + `incusbr-*` bridges | deletes those projects' VMs |
 | `delete_incusbr0_network` | preseed's `incusbr0` bridge | network only, no data |
 | `delete_default_storage_pool` | preseed's `default` pool | **erases pool**; needs instances + user-* projects gone first |
+| `remove_storage_usage_sampler` | the `ivm-storage-usage` timer + service + collector + `/run/ivm-storage-usage/` | none (no VM data); `ivm info` root.img USED -> `?` |
 
 Storage (`delete_default_storage_pool`) and network (`delete_incusbr0_network`) are split on purpose - they are orthogonal.
 
 Convenience targets:
 - `make vm-incus-uninstall-ivm` - safe; removes only `ivm` (no toggles, no sudo).
-- `make vm-incus-teardown-host` - DESTRUCTIVE; every toggle EXCEPT group removal (deletes all VMs + pool + bridges, disables the daemon; keeps packages + your `incus` group, so no re-login). Customize via the `VM_INCUS_HOST_TEARDOWN_FLAGS` Makefile var (e.g. append `-e vm_incus_uninstall_remove_user_from_incus_group=true`).
+- `make vm-incus-teardown-host` - DESTRUCTIVE; every toggle EXCEPT group removal (deletes all VMs + pool + bridges, removes the `ivm-storage-usage` sampler, disables the daemon; keeps packages + your `incus` group, so no re-login). Customize via the `VM_INCUS_HOST_TEARDOWN_FLAGS` Makefile var (e.g. append `-e vm_incus_uninstall_remove_user_from_incus_group=true`).
 
 ## Q&A
 

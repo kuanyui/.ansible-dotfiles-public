@@ -19,6 +19,7 @@
 #                          pool, so they must go BEFORE the pool can be deleted
 #   3. incusbr0 network  - detach the default-project profile's eth0 first
 #   4. default pool      - detach the default-project profile's root first
+#   4b. storage-usage sampler - the root timer behind `ivm info`'s root.img USED
 #   5. firewalld revert
 #   6. incus group remove
 #   7. disable daemon    - LAST: steps 1-4 need the daemon RUNNING
@@ -36,7 +37,7 @@
 
 - name: Compute whether any destructive `vm_incus_uninstall_*` toggle is enabled (gates the confirmation below)
   ansible.builtin.set_fact:
-    _incus_teardown_any_on: "{{ (vm_incus_uninstall_delete_all_instances | bool) or (vm_incus_uninstall_delete_autocreated_user_projects | bool) or (vm_incus_uninstall_delete_incusbr0_network | bool) or (vm_incus_uninstall_delete_default_storage_pool | bool) or (vm_incus_uninstall_disable_incus_daemon_and_socket | bool) or (vm_incus_uninstall_revert_firewalld_incusbr0_zone | bool) or (vm_incus_uninstall_remove_user_from_incus_group | bool) }}"
+    _incus_teardown_any_on: "{{ (vm_incus_uninstall_delete_all_instances | bool) or (vm_incus_uninstall_delete_autocreated_user_projects | bool) or (vm_incus_uninstall_delete_incusbr0_network | bool) or (vm_incus_uninstall_delete_default_storage_pool | bool) or (vm_incus_uninstall_remove_storage_usage_sampler | bool) or (vm_incus_uninstall_disable_incus_daemon_and_socket | bool) or (vm_incus_uninstall_revert_firewalld_incusbr0_zone | bool) or (vm_incus_uninstall_remove_user_from_incus_group | bool) }}"
 
 - name: Confirm before any destructive step - show the steps (checkboxes) + copy-paste command, require typing `yes`
   ansible.builtin.pause:
@@ -63,6 +64,7 @@
       - { flag: vm_incus_uninstall_delete_autocreated_user_projects, effect: "DELETE user-* projects (+ their instances and cached images) and incusbr-* bridges" }
       - { flag: vm_incus_uninstall_delete_incusbr0_network,          effect: "DELETE the incusbr0 bridge" }
       - { flag: vm_incus_uninstall_delete_default_storage_pool,      effect: "ERASE the default storage pool (all VM disks / the loop file)" }
+      - { flag: vm_incus_uninstall_remove_storage_usage_sampler,     effect: "remove the root ivm-storage-usage timer + reports (ivm info root.img USED -> ?)" }
       - { flag: vm_incus_uninstall_disable_incus_daemon_and_socket,  effect: "STOP + disable incus host-wide (affects ALL users, not just yours)" }
       - { flag: vm_incus_uninstall_revert_firewalld_incusbr0_zone,   effect: "move incusbr0 out of the firewalld trusted zone" }
       - { flag: vm_incus_uninstall_remove_user_from_incus_group,     effect: "remove you from the incus group (re-login to refresh)" }
@@ -218,6 +220,14 @@
     daemon_reload: true
   become: true
   when: _incus_uninstall_pool_mount_dropin is changed
+
+# ---------- Step 4b: remove the `ivm info` root.img usage sampler ----------
+# Reverse of install's sandboxed root sampler: stop / disable both units by their systemd
+# state, remove every file the install created, reload systemd. Shared with install (a
+# confirmed non-btrfs pool), so the two can never drift apart.
+- name: "`vm_incus_uninstall_remove_storage_usage_sampler`: remove the `ivm-storage-usage` timer, service, collector and `/run/ivm-storage-usage/` (`tasks/_ivm_storage_usage_sampler_remove.yml`)"
+  ansible.builtin.include_tasks: _ivm_storage_usage_sampler_remove.yml
+  when: vm_incus_uninstall_remove_storage_usage_sampler | bool
 
 # ---------- Step 5: revert the firewalld `incusbr0` trusted-zone change ----------
 # Mirror of install's firewalld step. `systemctl is-active firewalld` (NOT

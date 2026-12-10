@@ -1,0 +1,61 @@
+# Managed by Ansible (roles/vm_incus) - do not edit.
+# Samples each `user-<uid>` incus VM's root.img allocation for `ivm info` (incus keeps the
+# VM dirs root-only). Read-only, takes NO user input; root uid with NO capabilities.
+# Started every 5 min by ivm-storage-usage.timer; reports land in /run/ivm-storage-usage/.
+[Unit]
+Description=Sample incus VM root.img allocation for ivm info
+# Shutdown order: a run is stopped BEFORE incus, so it never holds the pool open while incus
+# unmounts it (a run takes milliseconds; TimeoutStopSec caps the wait at 5s).
+After=incus.service
+# incus bind-mounts the pool here while it runs. Not mounted (boot, incus stopped) = the run
+# is SKIPPED, not failed: no error in the journal, no failed unit.
+ConditionPathIsMountPoint=/var/lib/incus/storage-pools/default
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/ivm-storage-usage-collector --pool-dir /var/lib/incus/storage-pools/default --report-dir /run/ivm-storage-usage
+RuntimeDirectory=ivm-storage-usage
+# 0711: a user opens their own `<uid>.json` by name but cannot list whose reports exist.
+RuntimeDirectoryMode=0711
+# A oneshot's RuntimeDirectory is removed when it stops; the reports must outlive the run.
+RuntimeDirectoryPreserve=yes
+# Oneshot has no start timeout by default; a stuck run must not pile up. Shutdown: SIGTERM,
+# then SIGKILL after 5s - never holds up a reboot.
+TimeoutStartSec=2min
+TimeoutStopSec=5s
+Nice=10
+IOSchedulingPriority=7
+# Successful runs (systemd's own Starting / Finished lines included) stay out of the journal;
+# warnings / errors (`<4>` / `<3>`-prefixed by the collector, or a failed run) still show.
+LogLevelMax=notice
+
+# Sandbox: root uid, but no capabilities and a read-only view of the system.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+InaccessiblePaths=-/var/lib/incus/unix.socket -/var/lib/incus/unix.socket.user -/run/incus
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# A root uid may signal any other root process without CAP_KILL (kill(2): sender uid ==
+# target uid); the collector sends no signals. (PrivatePIDs= needs systemd >= 257.)
+SystemCallFilter=~kill tkill tgkill rt_sigqueueinfo rt_tgsigqueueinfo pidfd_send_signal
+UMask=0077

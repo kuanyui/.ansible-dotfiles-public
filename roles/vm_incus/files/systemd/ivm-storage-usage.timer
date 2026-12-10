@@ -1,0 +1,12 @@
+# Managed by Ansible (roles/vm_incus) - do not edit.
+[Unit]
+Description=Sample incus VM root.img allocation for ivm info every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=1min
+# No catch-up run at boot for samples missed while the host was off.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

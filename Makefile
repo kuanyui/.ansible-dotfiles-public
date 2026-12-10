@@ -145,9 +145,9 @@ vm-incus-uninstall-ivm:  ## Uninstall `ivm` + its `~/.local/share/ansible-manage
 VM_INCUS_HOST_TEARDOWN_EXTRA ?=
 
 ## `vm-incus-teardown-host`'s ansible flags: every destructive `vm_incus_uninstall_*` step EXCEPT `incus` group removal, plus $(VM_INCUS_HOST_TEARDOWN_EXTRA). To customize, set that var above - don't edit this line.
-VM_INCUS_HOST_TEARDOWN_FLAGS := -e vm_incus_uninstall_delete_all_instances=true -e vm_incus_uninstall_delete_autocreated_user_projects=true -e vm_incus_uninstall_delete_incusbr0_network=true -e vm_incus_uninstall_delete_default_storage_pool=true -e vm_incus_uninstall_disable_incus_daemon_and_socket=true -e vm_incus_uninstall_revert_firewalld_incusbr0_zone=true $(VM_INCUS_HOST_TEARDOWN_EXTRA)
+VM_INCUS_HOST_TEARDOWN_FLAGS := -e vm_incus_uninstall_delete_all_instances=true -e vm_incus_uninstall_delete_autocreated_user_projects=true -e vm_incus_uninstall_delete_incusbr0_network=true -e vm_incus_uninstall_delete_default_storage_pool=true -e vm_incus_uninstall_remove_storage_usage_sampler=true -e vm_incus_uninstall_disable_incus_daemon_and_socket=true -e vm_incus_uninstall_revert_firewalld_incusbr0_zone=true $(VM_INCUS_HOST_TEARDOWN_EXTRA)
 
-vm-incus-teardown-host:  ## DESTRUCTIVE host-level incus teardown: deletes ALL VMs, the `default` pool (ERASES disks), `incusbr0`, `user-*` projects + `incusbr-*` bridges, and disables the daemon. Keeps packages + your `incus` group. Needs sudo.
+vm-incus-teardown-host:  ## DESTRUCTIVE host-level incus teardown: deletes ALL VMs, the `default` pool (ERASES disks), `incusbr0`, `user-*` projects + `incusbr-*` bridges, removes the `ivm-storage-usage` root timer, and disables the daemon. Keeps packages + your `incus` group. Needs sudo.
 	$(PLAYBOOK) --diff --ask-become-pass $(PLAYBOOKS)/vm_incus_uninstall.yml $(VM_INCUS_HOST_TEARDOWN_FLAGS)
 
 vm-incus-check:  ## Dry-run `vm-incus-install` (`--check --diff`). Honors the same INCUS_STORAGE_POOL_* overrides.
