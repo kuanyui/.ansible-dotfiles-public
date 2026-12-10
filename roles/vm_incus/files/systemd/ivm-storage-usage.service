@@ -53,6 +53,13 @@ InaccessiblePaths=-/srv -/mnt -/media -/opt -/run/incus
 InaccessiblePaths=-/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/ssh
 InaccessiblePaths=-/etc/ssl/private -/etc/pki/tls/private
 InaccessiblePaths=-/etc/credstore -/etc/credstore.encrypted -/run/credstore -/run/credstore.encrypted
+# AppArmor (roles/apparmor `local_attachmentless_ivm_storage_usage`): once promoted to enforce,
+# may size root.img but never read VM disk contents - the one thing the pool bind above cannot
+# hide (a complain draft until then: logs only, no protection). `-` = run without it when it
+# is not loaded (AppArmor off, an SELinux distro, apparmor role not applied) or cannot be
+# attached; `make vm-incus-install` prints whether it is loaded. NoNewPrivileges= does not
+# block it: a switch FROM unconfined is allowed (linux security/apparmor/domain.c no_new_privs).
+AppArmorProfile=-local_attachmentless_ivm_storage_usage
 PrivateDevices=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=none

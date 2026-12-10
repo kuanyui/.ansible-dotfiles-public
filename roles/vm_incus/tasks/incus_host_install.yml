@@ -876,6 +876,36 @@
   changed_when: false
   when: _ivm_storage_usage_install | bool
 
+# The unit's `AppArmorProfile=-...` runs the sampler unconfined, silently, when the profile
+# (deployed by roles/apparmor) is not loaded - so say which case this host is in. "Loaded" is
+# not proof of attachment (`-` also hides an attach error): audit lines naming the profile are.
+- name: Probe whether AppArmor profile `local_attachmentless_ivm_storage_usage` (roles/apparmor) is loaded for `ivm-storage-usage.service` (only when `_ivm_storage_usage_install`)
+  ansible.builtin.shell: |
+    set -eu
+    aa_profile_name=local_attachmentless_ivm_storage_usage
+    aa_profiles_list=/sys/kernel/security/apparmor/profiles
+    if [ ! -r /sys/module/apparmor/parameters/enabled ] || [ "$(cat /sys/module/apparmor/parameters/enabled)" != Y ]; then
+      echo "AppArmor is not enabled on this host - ivm-storage-usage.service runs under its systemd sandbox only"
+      exit 0
+    fi
+    grep_exit_status=0
+    aa_profile_line=$(grep --max-count=1 "^$aa_profile_name (" "$aa_profiles_list") || grep_exit_status=$?
+    case "$grep_exit_status" in
+      0) echo "AppArmor profile loaded: $aa_profile_line - ivm-storage-usage.service TRIES to attach it at each start (an attach error is ignored: \`-\` prefix; proof of attachment: audit lines with profile=\"$aa_profile_name\")" ;;
+      1) echo "WARNING: AppArmor is enabled but $aa_profile_name is not loaded - ivm-storage-usage.service runs WITHOUT it. Deploy it with: make apply-apparmor" ;;
+      *) echo "WARNING: cannot read $aa_profiles_list (grep exit $grep_exit_status) - AppArmor state of ivm-storage-usage.service unknown" ;;
+    esac
+  become: true
+  register: _ivm_storage_usage_apparmor_status
+  changed_when: false
+  check_mode: false
+  when: _ivm_storage_usage_install | bool
+
+- name: Report whether AppArmor profile `local_attachmentless_ivm_storage_usage` is loaded for `ivm-storage-usage.service` (only when `_ivm_storage_usage_install`)
+  ansible.builtin.debug:
+    msg: "{{ _ivm_storage_usage_apparmor_status.stdout }}"
+  when: _ivm_storage_usage_install | bool
+
 # ---------- Per-user networking: route `user-<uid>` VMs through the standard incusbr0 ----------
 # Unprivileged `incus`-group users get a per-user restricted project `user-<uid>`
 # whose AUTO-created bridge `incusbr-<uid>` can come up with NO IPv4 (empty

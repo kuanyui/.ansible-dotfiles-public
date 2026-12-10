@@ -179,6 +179,34 @@ def _post_check_qtwebengine(project_dir: Path, container) -> int:
     return container.exec("bash", "-c", script, user="root", check=False).returncode
 
 
+def _post_check_ivm_storage_usage(project_dir: Path, container) -> int:
+    """Verify `local_attachmentless_ivm_storage_usage` (a STATIC profile) deployed as a
+    `flags=(complain)` draft that the `_install.yml` mode step never touched. It is registered
+    with `own_flags_mode: true` so that step skips it; a regression would make a real aa-enforce
+    rewrite the header and silently promote an untuned profile. The aa-* tools are stubs here
+    (they rewrite nothing), so the load-bearing check is the stubs' recorded argv
+    (`dummy_commands/aa-enforce`): the mode step ran, listed a normal static profile, and did
+    NOT list ours. On promotion to enforce, flip both expectations."""
+    ours = "/etc/apparmor.d/local_attachmentless_ivm_storage_usage"
+    mode_calls_log = "/tmp/sandbox-stub-mode-calls.log"
+    script = f"""
+        fail=0
+        [ -f "{ours}" ] || {{ echo "  FAIL  {ours} not deployed"; exit 1; }}
+        head -4 "{ours}" | grep -q 'THIS_FILE_IS_MANAGED_BY_ANSIBLE__DO_NOT_EDIT_MANUALLY' \
+            || {{ echo "  FAIL  managed marker missing"; fail=1; }}
+        grep -q '^profile local_attachmentless_ivm_storage_usage flags=(complain) {{' "{ours}" \
+            || {{ echo "  FAIL  flags=(complain) missing from the deployed draft"; fail=1; }}
+        grep -q '/etc/apparmor.d/local_attachmentless_glycin' "{mode_calls_log}" \
+            || {{ echo "  FAIL  no mode-step call with a normal static profile in {mode_calls_log}"; fail=1; }}
+        if grep -q 'local_attachmentless_ivm_storage_usage' "{mode_calls_log}"; then
+            echo "  FAIL  mode step passed the complain draft to aa-enforce / aa-complain"; fail=1
+        fi
+        if [ "$fail" -eq 0 ]; then echo "  OK    ivm_storage_usage: complain draft deployed, skipped by the mode step"; fi
+        exit $fail
+    """
+    return container.exec("bash", "-c", script, user="root", check=False).returncode
+
+
 def _post_check_aaa_logs(project_dir: Path, container) -> int:
     """Verify the aaa-logs helper deployed and runs. Smoke test: executable, carries the
     managed marker, `aaa-logs 5` exits 0 (no denials in a fresh sandbox is fine - the read
@@ -202,8 +230,8 @@ def _post_check_aaa_logs(project_dir: Path, container) -> int:
 
 def _post_check_all(project_dir: Path, container) -> int:
     """AppArmor profile syntax validation + seccomp-derive + aaa-rpmnew + aaa-logs + orphan
-    cleanup + qtwebengine hardening, combined so a single post_check covers all. Returns the sum
-    of return codes (non-zero fails)."""
+    cleanup + qtwebengine hardening + ivm_storage_usage complain draft, combined so a single
+    post_check covers all. Returns the sum of return codes (non-zero fails)."""
     return (
         _post_check_apparmor_syntax(project_dir, container)
         + _post_check_seccomp_derive(project_dir, container)
@@ -211,6 +239,7 @@ def _post_check_all(project_dir: Path, container) -> int:
         + _post_check_aaa_logs(project_dir, container)
         + _post_check_orphan_cleanup(project_dir, container)
         + _post_check_qtwebengine(project_dir, container)
+        + _post_check_ivm_storage_usage(project_dir, container)
     )
 
 

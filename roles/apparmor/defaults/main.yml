@@ -59,6 +59,10 @@ apparmor_shadowed_system_profiles:
 # Static AppArmor profiles managed by this role.
 # src: filename under roles/apparmor/files/profiles/
 # dest: filename deployed to /etc/apparmor.d/ (no extension)
+# own_flags_mode: (optional, only `true`) the static counterpart of
+#   `apparmor_template_profile_names_own_flags_mode` below - the profile keeps its in-file
+#   `flags=(complain)` draft header; the mode step in `tasks/_install.yml` skips it. On promoting
+#   the draft to enforce, drop this key together with the flag.
 apparmor_static_profiles:
   - src: local_attachmentless_glycin.aa
     dest: local_attachmentless_glycin
@@ -66,6 +70,11 @@ apparmor_static_profiles:
     dest: local_attachmentless_mpv_gpu
   - src: local_attachmentless_podman_ai_agent.aa
     dest: local_attachmentless_podman_ai_agent
+  # roles/vm_incus `ivm-storage-usage.service` (root.img size sampler); complain draft until
+  # tuned from audit on a real incus host.
+  - src: local_attachmentless_ivm_storage_usage.aa
+    dest: local_attachmentless_ivm_storage_usage
+    own_flags_mode: true
 
 # Abstraction fragments deployed to /etc/apparmor.d/abstractions/.
 # These are included by profiles via #include <abstractions/...> and must NOT be aa-enforce'd.

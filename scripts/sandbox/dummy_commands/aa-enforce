@@ -2,4 +2,7 @@
 # Sandbox stub for AppArmor userspace tools (aa-enforce, aa-status, etc.).
 # These require a running AppArmor kernel module; silently return 0.
 echo "[sandbox stub] $(basename "$0") $*"
+# Mode commands also record their argv, so a post-check can assert WHICH profiles the role's
+# mode step passed (an own-flags complain draft must never be among them).
+echo "$(basename "$0") $*" >> /tmp/sandbox-stub-mode-calls.log
 exit 0

@@ -122,9 +122,9 @@
     # in-file flag - a `flags=(complain)` draft (silently promoted to enforce before it is tuned)
     # or a `flags=(default_allow)` profile (turned into default-deny, breaking the app). Those are
     # loaded as-is by the `Reload apparmor` handler and never mode-switched here. Do NOT add that
-    # list to this path.
+    # list to this path. Static entries carrying `own_flags_mode` are skipped for the same reason.
     _aa_mode_paths: >-
-      {{ ((apparmor_static_profiles | map(attribute='dest') | list)
+      {{ ((apparmor_static_profiles | rejectattr('own_flags_mode', 'defined') | map(attribute='dest') | list)
           + apparmor_template_profile_names)
          | map('regex_replace', '^', '/etc/apparmor.d/')
          | list }}
@@ -147,3 +147,41 @@
     - mscore
     - anydesk
     - dbeaver
+
+# =============================================
+# Load own-flags static profiles missing from the kernel
+# =============================================
+# The mode step above skips them (it would rewrite their `flags=(complain)` draft header), so
+# only the `Reload apparmor` handler loads them - and it fires only when a file changed. A run
+# that copied the file but died before the handler would leave the draft unloaded for good.
+
+- name: "`apparmor_parser --replace` each `apparmor_static_profiles` entry with `own_flags_mode` that `/sys/kernel/security/apparmor/profiles` does not list"
+  ansible.builtin.shell: |
+    set -eu
+    aa_profiles_list=/sys/kernel/security/apparmor/profiles
+    if [ ! -r "$aa_profiles_list" ]; then
+      echo "skipped: $aa_profiles_list unreadable (AppArmor off or securityfs not mounted)"
+      exit 0
+    fi
+    for aa_profile_name in {{ _aa_own_flags_static_profile_names | join(' ') }}; do
+      grep_exit_status=0
+      grep --quiet "^$aa_profile_name (" "$aa_profiles_list" || grep_exit_status=$?
+      case "$grep_exit_status" in
+        0) ;;
+        1)
+          echo "+ apparmor_parser --replace /etc/apparmor.d/$aa_profile_name"
+          apparmor_parser --replace "/etc/apparmor.d/$aa_profile_name"
+          ;;
+        *)
+          echo "ERROR: cannot read $aa_profiles_list (grep exit $grep_exit_status)" >&2
+          exit 1
+          ;;
+      esac
+    done
+  vars:
+    _aa_own_flags_static_profile_names: "{{ apparmor_static_profiles | selectattr('own_flags_mode', 'defined') | map(attribute='dest') | list }}"
+  become: true
+  register: apparmor__own_flags_static_loaded
+  changed_when: "'+ apparmor_parser' in apparmor__own_flags_static_loaded.stdout"
+  when: apparmor_static_profiles | selectattr('own_flags_mode', 'defined') | list | length > 0
+  tags: apparmor

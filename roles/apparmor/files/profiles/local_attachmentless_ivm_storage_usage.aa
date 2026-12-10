@@ -1,0 +1,47 @@
+# THIS_FILE_IS_MANAGED_BY_ANSIBLE__DO_NOT_EDIT_MANUALLY
+# ivm-storage-usage sampler AppArmor profile - /etc/apparmor.d/local_attachmentless_ivm_storage_usage
+#
+# Confines `ivm-storage-usage.service` (roles/vm_incus): a root Python collector run every 5 min,
+# whose ONLY capability is CAP_DAC_READ_SEARCH. Attached by that unit's
+# `AppArmorProfile=-local_attachmentless_ivm_storage_usage` (`-` = the unit runs without it when
+# it is not loaded; `make vm-incus-install` prints which).
+#
+# Goal (in enforce mode): it may SIZE every VM's root.img, never READ VM disk contents. The
+# only file contents it reads are Python, its libraries, itself and its own /proc entries.
+# - The VM dirs and root.img are opened O_PATH, which skips the LSM open check (linux
+#   fs/open.c do_dentry_open returns before security_file_open), so they need no rule here.
+#   The fstat / stat on them is a getattr, which abi 5.0 policy grants to every path
+#   (UNVERIFIED on a real kernel: before promotion, check sizing works AND a content open is
+#   denied).
+# - The two pool dirs it lists are opened O_RDONLY: `r` on those DIRS only (entry names).
+#
+# flags=(complain): DRAFT - permits everything and logs what enforce mode would deny, so NO
+# protection yet; tuned from that audit on a real host, then promoted. Audit lines naming this
+# profile also prove the unit attached it. Registered with `own_flags_mode: true` so the role's
+# aa-enforce step leaves this header alone; on promotion, drop that key and this flag together.
+
+abi <abi/5.0>,
+#include <tunables/global>
+
+profile local_attachmentless_ivm_storage_usage flags=(complain) {
+    #include <abstractions/base>
+    #include <abstractions/python>
+
+    # Traverse the VM dirs incus locks to its QEMU user (mode 0100).
+    capability dac_read_search,
+
+    /usr/local/libexec/ivm-storage-usage-collector r,
+
+    # Mount-root checks on its own fds. `owner` = root-owned here, so other root processes'
+    # entries match too (`@{pid}` is any pid, not this one).
+    owner @{PROC}/@{pid}/mountinfo r,
+    owner @{PROC}/@{pid}/fdinfo/[0-9]* r,
+
+    /var/lib/incus/storage-pools/default/ r,
+    /var/lib/incus/storage-pools/default/virtual-machines/ r,
+
+    # Reports: write a staging file, rename it over `<uid>.json`, delete stale ones.
+    /run/ivm-storage-usage/ r,
+    /run/ivm-storage-usage/.[0-9]*.json.staging rw,
+    /run/ivm-storage-usage/[0-9]*.json w,
+}

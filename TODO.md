@@ -5,6 +5,20 @@ this file is the git-tracked, cross-machine source of truth). Keep in sync.
 
 Status: `[ ]` pending · `[~]` in progress · `[x]` done · `[blocked: #N]`
 
+## ivm-storage-usage sampler: AppArmor profile (may size root.img, never read contents)
+
+- [x] `roles/apparmor` static profile `local_attachmentless_ivm_storage_usage` (complain
+  draft, `own_flags_mode: true` keeps it out of the `aa-enforce` step) + sandbox post-check;
+  `ivm-storage-usage.service` attaches it via `AppArmorProfile=-...`; install prints the state
+- [ ] audit on a real incus host (`make apply-apparmor`, `make vm-incus-install`, wait 2+
+  timer runs, `make aa-log-recent LOG_SINCE_SECS=900`): lines with
+  `profile="local_attachmentless_ivm_storage_usage"` prove the unit attached it; count them
+  (log volume); tune the rules from them
+- [ ] before promoting to enforce: confirm sizing still works AND a content open of `root.img`
+  is denied; then drop `flags=(complain)` + `own_flags_mode` together and flip the sandbox
+  post-check expectations
+- [ ] `make sandbox-apparmor` - blocked in this exec env (no podman); run on a real host
+
 ## ivm info Usage group (post-init how-to, no more forgetting `llm-key`)
 
 - [x] template schema: optional `usage:` (list of short strings) - the post-init
