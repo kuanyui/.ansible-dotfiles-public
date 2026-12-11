@@ -27,7 +27,7 @@ _ivm_subcommands=(
   'cd:cd the shell into a VM'\''s host-bound dir (completes VM -> its dir)'
   'info:target VM info - status, image, hw, network, mounts, storage (cwd or --name)'
   'adopt:bring an unmanaged Incus VM (hand-made or old-ivm) under ivm management (requires --name)'
-  'storage-status:show host incus storage pool status (driver/loop/mount/fstab/verdict)'
+  'storage-status:show host incus storage pool status (driver/loop/mount/fstab/verdict) + Storage tree of every VM'
   'overwrite-dotfiles:re-push staged dotfiles into the VM'
   'update:upgrade all packages in the VM'
   'provision:install distro bundle(s) / thirdparty recipe(s) onto the VM'
@@ -343,7 +343,12 @@ case "$state" in
             fi ;;
         esac
         _ivm_add_vms_ungrouped 'VM' ${(f)"$(_ivm_vms_with_state_and_dir $_ivm_actionable_incus_states)"} ;;
-      storage-status) compadd -- --json ;;
+      storage-status)
+        local -a _ivm_storage_status_flags
+        _ivm_storage_status_flags=(
+          '--json:machine-readable pool status only (no Storage tree)'
+        )
+        _describe -t flags 'flag' _ivm_storage_status_flags ;;
       mount)
         # 1=mount, then the action (ls/attach/shadow/detach); flags may sit between -> skip them.
         local _ivm_mount_action="" _ivm_mount_word_index

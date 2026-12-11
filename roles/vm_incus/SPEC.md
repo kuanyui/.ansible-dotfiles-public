@@ -138,7 +138,7 @@ from the only command that clears the state.
 | `cd` | `[<vm>]` | print a VM's host-bound dir (`user.ivm_host_bound_dir`) to stdout, for the `ivm()` shell wrapper (`files/shell-init/ivm.sh`) to `cd` into - a child process can't change the parent shell's cwd. Resolves the VM by NAME (the INVERSE of cwd resolution; no `--name`). NO arg => list managed VMs + dirs on STDERR (stdout stays empty, so the wrapper cd's nowhere). Completes VM names -> their dirs. An unbound (sentinel) or legacy (tag absent) VM MUST be refused (non-zero exit, empty stdout) - it has no dir to jump to. |
 | `top` | `[incus args]` | raw `incus top` passthrough (live per-instance CPU/mem/disk). |
 | `adopt` | (`--name` required) | bring an unmanaged VM (hand-made / older-ivm) under ivm management. |
-| `storage-status` | `[--json]` | show the host `default` storage pool status (driver, loop file, mount, fstab, verdict). |
+| `storage-status` | `[--json]` | show the host `default` storage pool status (driver, loop file, mount, fstab, verdict), then the Storage tree of `info` for EVERY VM on that pool: the same pool rows (host fs -> pool `.img` -> pool filesystem), then per VM (current incus project, sorted by name) a bold `VM <name>` heading line with its snapshots + `root.img` + guest `/` under it - same columns, figures, legend and colors as `info`. Instances not in the tree (containers, VMs on another pool) are named on a gray `(not in this tree: ...)` line; a failed `incus list` prints `(VMs unknown - ...)`, never "no VMs". `--json` = the pool status JSON only (no tree); `--dry-run` skips the tree and says so. |
 
 ### 2c. `set` / `unset <aspect>` (guest settings)
 

@@ -5,6 +5,13 @@ this file is the git-tracked, cross-machine source of truth). Keep in sync.
 
 Status: `[ ]` pending · `[~]` in progress · `[x]` done · `[blocked: #N]`
 
+## `ivm storage-status`: Storage tree of every VM on the pool
+
+- [x] after the inspector's text: the `ivm info` pool rows, then per VM a bold `VM <name>`
+  heading with its snapshots + `root.img` + guest `/` under it (`--json` unchanged)
+- [ ] decide whether `ivm info` switches to the same `VM <name>` heading layout (user: later)
+- [ ] `make vm-incus-sandbox` - blocked in this exec env (no podman); run on a real host
+
 ## ivm-storage-usage sampler: AppArmor profile (may size root.img, never read contents)
 
 - [x] `roles/apparmor` static profile `local_attachmentless_ivm_storage_usage` (complain

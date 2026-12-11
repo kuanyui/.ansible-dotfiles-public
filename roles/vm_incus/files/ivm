@@ -211,6 +211,7 @@ DISTRO_TO_ANSIBLE_OS_FAMILY: dict[str, str] = {
 # ONLY when the target stream is a TTY and NO_COLOR is unset - redirected/piped output (and
 # a `--dry-run` captured to a file) must stay plain. Gating is per-stream because ivm
 # prints to BOTH stderr (status/previews) and stdout (`info`, `list`).
+ANSI_BOLD: str = "\033[1m"
 ANSI_BOLD_CYAN: str = "\033[1;36m"
 ANSI_GREEN: str = "\033[32m"
 ANSI_YELLOW: str = "\033[33m"
@@ -3758,18 +3759,20 @@ def root_disk_allocated_bytes_from_report(name: str, storage_pool_name: str) -> 
     return allocated_bytes, f"as of {sampled_at_text}"
 
 
-def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict[str, Any],
-                           snapshot_count: str) -> list[StorageTreeRow | StorageTreeTextLine]:
-    """`ivm info`'s Storage tree, OUTERMOST level first - each row lives INSIDE the one above:
-    host filesystem -> the pool's loop backing file (`.img`) -> the pool filesystem -> this VM's
-    snapshots + `root.img` -> the guest's own `/`. Every figure ivm can read WITHOUT root is
-    filled; the root-only ones (`root.img` on-disk bytes - its dir is root-only, incus mode
-    0700 - and snapshot sizes) stay None -> `?`, never a guess. Every row prints every run.
-    The pool side (which `.img` backs the pool, its footprint, the pool's used/total, driver,
-    mountpoint) comes from the SAME inspector `ivm storage-status` runs
-    (`incus_storage_pool.py status --json`), so the two commands can never disagree; that
-    inspector covers the `default` pool only."""
-    storage_pool_name: str = root_device.get("pool") or "default"
+def sparse_file_text(text: str) -> str:
+    """`text` (a sparse file's name, or the word `sparse`) in the Storage tree's sparse-file
+    color - plain off a TTY; `storage_tree_lines` aligns on VISIBLE width."""
+    return colorize(text, SPARSE_FILE_COLOR, stream=sys.stdout)
+
+
+def pool_storage_tree_rows(root: Path, storage_pool_name: str) -> list[StorageTreeRow | StorageTreeTextLine]:
+    """The Storage tree's POOL levels, shared by `ivm info` and `ivm storage-status`, OUTERMOST
+    first - each row lives INSIDE the one above: host filesystem -> the pool's loop backing file
+    (`.img`) -> the pool filesystem. Every figure ivm can read WITHOUT root is filled; the rest
+    stay None -> `?`, never a guess. Every row prints every run. The pool side (which `.img`
+    backs the pool, its footprint, the pool's used/total, driver, mountpoint) comes from the
+    SAME inspector `ivm storage-status` runs (`incus_storage_pool.py status --json`), so the two
+    commands can never disagree; that inspector covers the `default` pool only."""
     inspector_status: dict[str, Any] = {}
     storage_inspector: Path = root / "incus_storage_pool.py"
     if storage_pool_name == "default" and storage_inspector.is_file():
@@ -3784,13 +3787,7 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
     pool_image_path: str = inspector_status.get("loop_file") or ""
     pool_image_footprint: dict[str, Any] = inspector_status.get("loop_footprint") or {}
     rows: list[StorageTreeRow | StorageTreeTextLine] = []
-
-    # Inline colors (plain off a TTY; `storage_tree_lines` aligns on VISIBLE width).
-    def sparse_file_text(text: str) -> str:
-        return colorize(text, SPARSE_FILE_COLOR, stream=sys.stdout)
-
     sparse_word: str = sparse_file_text("sparse")
-    vm_name_text: str = colorize(name, HIGHLIGHT_COLOR, stream=sys.stdout)
     if not inspector_status:
         unavailable_reason: str = (f"pool `{storage_pool_name}` - the storage inspector covers `default` only"
                                    if storage_pool_name != "default"
@@ -3864,18 +3861,34 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
             "(allocated / unallocated: ? - pool driver unknown)" if storage_pool_driver == "?"
             else "(allocated / unallocated: n/a - not a btrfs pool)",
             ANSI_GRAY))
+    return rows
+
+
+def vm_storage_tree_rows(name: str, status: str, root_device: dict[str, Any], snapshot_count: str, *,
+                         branch_prefix: str, under_vm_heading: bool) -> list[StorageTreeRow | StorageTreeTextLine]:
+    """ONE VM's Storage-tree levels, INSIDE the pool rows of `pool_storage_tree_rows`: its
+    snapshots + `root.img` -> the guest's own `/`. `branch_prefix` = the tree glyphs left of
+    this VM's branches. `under_vm_heading`: the rows sit under a `VM <name>` heading line
+    (`ivm storage-status`), so they drop the `of <name>` / `in <name>` their labels carry
+    when they hang straight off the pool (`ivm info`). Root-only figures (snapshot sizes) stay
+    None -> `?`, never a guess."""
+    storage_pool_name: str = root_device.get("pool") or "default"
+    sparse_word: str = sparse_file_text("sparse")
+    vm_name_text: str = colorize(name, HIGHLIGHT_COLOR, stream=sys.stdout)
+    rows: list[StorageTreeRow | StorageTreeTextLine] = []
     # A snapshot shares the pool's capacity: it has a size (USED - root-only) but no FREE /
     # MAX / % of its own. None at all -> every column `-`. The count is a figure, not a
     # note, so it stays in the (uncolored) label.
     vm_snapshot_count: int = int(snapshot_count) if snapshot_count.isdigit() else -1
+    snapshots_label_text: str = "snapshots" if under_vm_heading else f"snapshots of {vm_name_text}"
     rows.append(StorageTreeRow(
-        f"      ├─ snapshots of {vm_name_text}: {snapshot_count if vm_snapshot_count >= 0 else '?'}",
+        f"{branch_prefix}├─ {snapshots_label_text}: {snapshot_count if vm_snapshot_count >= 0 else '?'}",
         not_applicable_columns=(STORAGE_TREE_COLUMNS if vm_snapshot_count == 0
                                 else ("FREE", "MAX", "%"))))
     root_disk_max_bytes: int | None = size_to_bytes(str(root_device.get("size", "")))
     root_disk_allocated_bytes, root_disk_usage_note = root_disk_allocated_bytes_from_report(name, storage_pool_name)
     rows.append(StorageTreeRow(
-        f"      └─ {sparse_file_text('root.img')} of {vm_name_text}",
+        f"{branch_prefix}└─ {sparse_file_text('root.img')}" + ("" if under_vm_heading else f" of {vm_name_text}"),
         note=(f"{sparse_word} raw disk image; "
               + (f"USED = {colorize('actually occupied', ANSI_BRIGHT_WHITE, stream=sys.stdout)}, "
                  f"{root_disk_usage_note}" if root_disk_allocated_bytes is not None else root_disk_usage_note)),
@@ -3886,11 +3899,72 @@ def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict
     guest_root_df: tuple[int, int, int] | None = (
         guest_root_df_bytes(name) if status.upper() == "RUNNING" else None)
     rows.append(StorageTreeRow(
-        f"         └─ / in {vm_name_text}",
+        f"{branch_prefix}   └─ / in {'guest' if under_vm_heading else vm_name_text}",
         note="guest fs, its own `df /`" if status.upper() == "RUNNING" else "guest fs; vm not running",
         used_bytes=guest_root_df[0] if guest_root_df else None,
         free_bytes=guest_root_df[1] if guest_root_df else None,
         max_bytes=guest_root_df[2] if guest_root_df else None))
+    return rows
+
+
+def info_storage_tree_rows(root: Path, name: str, status: str, root_device: dict[str, Any],
+                           snapshot_count: str) -> list[StorageTreeRow | StorageTreeTextLine]:
+    """`ivm info`'s Storage tree, OUTERMOST level first - each row lives INSIDE the one above:
+    host filesystem -> the pool's loop backing file (`.img`) -> the pool filesystem -> this VM's
+    snapshots + `root.img` -> the guest's own `/` (`pool_storage_tree_rows` +
+    `vm_storage_tree_rows`)."""
+    storage_pool_name: str = root_device.get("pool") or "default"
+    return (pool_storage_tree_rows(root, storage_pool_name)
+            + vm_storage_tree_rows(name, status, root_device, snapshot_count,
+                                   branch_prefix="      ", under_vm_heading=False))
+
+
+def storage_status_tree_rows(root: Path) -> list[StorageTreeRow | StorageTreeTextLine]:
+    """`ivm storage-status`'s Storage tree: the `default` pool's levels (as in `ivm info`), then
+    EVERY VM of the current incus project whose root disk lives in that pool, by name: a bold
+    `VM <name>` heading line, under it that VM's snapshots + `root.img` + guest `/`. ONE
+    `incus list --format json` call supplies each VM's state, root device and snapshot list
+    (InstanceFull, upstream `shared/api/instance.go`). Instances left out of the tree
+    (containers, VMs on another pool) are NAMED on a gray line, never silently dropped; a
+    failed `incus list` says so instead of claiming "no VMs"."""
+    storage_pool_name: str = "default"
+    rows: list[StorageTreeRow | StorageTreeTextLine] = pool_storage_tree_rows(root, storage_pool_name)
+    incus_list_output: str = capture(["incus", "list", "--format", "json"])
+    try:
+        instances: Any = json.loads(incus_list_output) if incus_list_output else None
+    except json.JSONDecodeError:
+        instances = None
+    if not isinstance(instances, list):
+        rows.append(StorageTreeTextLine("      └─ ", "(VMs unknown - `incus list --format json` failed)", ANSI_GRAY))
+        return rows
+    pool_vm_instances: list[dict[str, Any]] = []
+    left_out_instance_notes: list[str] = []
+    for instance in sorted((instance for instance in instances if isinstance(instance, dict)),
+                           key=lambda instance: str(instance.get("name") or "")):
+        instance_name: str = str(instance.get("name") or "?")
+        instance_root_device: dict[str, Any] = (instance.get("expanded_devices") or {}).get("root") or {}
+        if instance.get("type") != "virtual-machine":
+            left_out_instance_notes.append(f"{instance_name} ({instance.get('type') or '?'})")
+        elif (instance_root_device.get("pool") or "default") != storage_pool_name:
+            left_out_instance_notes.append(f"{instance_name} (pool `{instance_root_device.get('pool')}`)")
+        else:
+            pool_vm_instances.append(instance)
+    if not pool_vm_instances:
+        rows.append(StorageTreeTextLine("      └─ ", "(no VMs on this pool in this incus project)", ANSI_GRAY))
+    for vm_index, instance in enumerate(pool_vm_instances):
+        vm_name: str = str(instance.get("name"))
+        last_vm_in_pool: bool = vm_index == len(pool_vm_instances) - 1
+        rows.append(StorageTreeTextLine(
+            f"      {'└─' if last_vm_in_pool else '├─'} ",
+            f"VM {colorize(vm_name, HIGHLIGHT_COLOR, stream=sys.stdout)}", ANSI_BOLD))
+        rows += vm_storage_tree_rows(
+            vm_name, str(instance.get("status") or "?"),
+            (instance.get("expanded_devices") or {}).get("root") or {},
+            str(len(instance.get("snapshots") or [])),
+            branch_prefix="         " if last_vm_in_pool else "      │  ", under_vm_heading=True)
+    if left_out_instance_notes:
+        rows.append(StorageTreeTextLine(
+            "", f"(not in this tree: {', '.join(left_out_instance_notes)})", ANSI_GRAY))
     return rows
 
 
@@ -4497,7 +4571,9 @@ def cmd_storage_status(root: Path, *, as_json: bool, dry_run: bool) -> None:
     /etc/fstab line, the recorded request (storage-info.json), and a consistency
     verdict. Delegates to the shared `incus_storage_pool.py` inspector (the same one
     the `make incus-install` post-step runs), so host setup and `ivm` report storage
-    identically. Read-only - unreadable admin-only fields fall back to the record."""
+    identically. Then the Storage tree of `ivm info`, for EVERY VM on that pool
+    (`storage_status_tree_rows`). `--json` prints the inspector's JSON only (no tree).
+    Read-only - unreadable admin-only fields fall back to the record."""
     inspector: Path = root / "incus_storage_pool.py"
     if not inspector.exists():
         die(f"storage inspector not found at {inspector} - run `make incus-install` first")
@@ -4506,6 +4582,15 @@ def cmd_storage_status(root: Path, *, as_json: bool, dry_run: bool) -> None:
     inspector_cmd: list[str] = [sys.executable, str(inspector), "--root", str(root),
                                 *(["--json"] if as_json else []), "status"]
     run(inspector_cmd, dry_run=dry_run)
+    if as_json:
+        return
+    if dry_run:
+        print("(--dry-run: Storage tree not computed - it runs the inspector, `incus list` and "
+              "a `df /` in each running VM)", file=sys.stderr)
+        return
+    print()
+    for line in storage_tree_lines(storage_status_tree_rows(root)):
+        print(line)
 
 
 def cmd_stub(subcommand: str) -> NoReturn:
@@ -4580,9 +4665,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     storage_status_parser: argparse.ArgumentParser = sub.add_parser(
         "storage-status",
-        help="show the host incus storage pool status (driver, loop file, mount, fstab, verdict)",
+        help="show the host incus storage pool status (driver, loop file, mount, fstab, verdict) "
+             "+ the Storage tree of every VM on the pool",
         description=cmd_storage_status.__doc__)
-    storage_status_parser.add_argument("--json", action="store_true", help="machine-readable output")
+    storage_status_parser.add_argument("--json", action="store_true",
+                                       help="machine-readable output (the pool status only, no Storage tree)")
 
     # `set`/`unset <aspect>`: configure a guest setting. TWO levels like `mount` - the verb, then
     # the aspect. The aspect subparser is NOT `required`, so a bare `ivm set` / `ivm unset` parses
