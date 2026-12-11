@@ -5,6 +5,43 @@ this file is the git-tracked, cross-machine source of truth). Keep in sync.
 
 Status: `[ ]` pending · `[~]` in progress · `[x]` done · `[blocked: #N]`
 
+## incus `default` pool: grow the role-built btrfs loop `.img`
+
+Notes (research done, nothing built yet; NOT in the role docs until the command exists):
+
+- When: `ivm storage-status`'s btrfs line shows `unallocated` near 0 + a tiny
+  `free (estimated)` = pool full; any VM write can fail (guest I/O errors, `Error` state)
+- Why not `incus storage set default size=...`: the role builds the loop itself (`truncate`
+  + `mkfs.btrfs` + fstab + mount) and hands incus the MOUNTED DIR as `source` - incus does
+  not know a loop file is underneath
+- Size limit (sparse trap): new size <= `.img` USED + host fs FREE, minus headroom. A larger
+  size is accepted silently, but once the pool fills, the HOST fs fills first and the btrfs
+  inside fails. More needed -> grow the host disk / partition first
+- Manual steps (online, VMs keep running; untested on a real host - no root / incus here):
+  `sudo losetup --associated <.img>` (-> `/dev/loopN`); `sudo truncate --size='>115G' <.img>`
+  (`>` = at least: never shrinks); `sudo losetup --set-capacity /dev/loopN`;
+  `sudo btrfs filesystem resize max <loop mount point>`; then `ivm storage-status`
+- Sources: GNU coreutils `truncate` invocation (`>` = "at least"); util-linux
+  `sys-utils/losetup.8.adoc` (`--set-capacity` = "Force the loop driver to reread the size
+  of the file"); btrfs-progs `Documentation/btrfs-filesystem.rst` (`resize max` on a MOUNTED
+  fs, "Growing is usually instant"; `--offline` = UNMOUNTED images only)
+- Afterwards (checked in `incus_storage_pool.py`): `make vm-incus-install` keeps the grown
+  file (`ensure_loop_file` never re-formats / truncates a file holding a filesystem);
+  `verdict()` compares driver + mount source only, not size; `storage-info.json` keeps the
+  OLD `size` (only used in the teardown-rebuild hint)
+
+- [ ] `incus_storage_pool.py grow` + `make vm-incus-grow-storage INCUS_STORAGE_POOL_SIZE=...`
+  (role command, NOT `ivm`: needs sudo + changes the pool ALL users share; `ivm` uses no
+  sudo): `losetup --associated` -> `truncate --size='>...'` -> `losetup --set-capacity` ->
+  `btrfs filesystem resize max` -> update `storage-info.json` `size`; print each command
+  first + "sudo may prompt"
+- [ ] its guards (fail loudly): grow only, never shrink; new size <= `.img` on-disk + host fs
+  available (sparse overcommit fills the host fs first); role-built loop only (`build_loop`)
+- [ ] decide (user): `ivm storage-status` prints a "pool nearly full - grow with
+  `make vm-incus-grow-storage`" hint (`ivm` stays read-only)
+- [ ] only once built: document `make vm-incus-grow-storage` in
+  `roles/vm_incus/docs/incus-host-setup.md` (the When / size limit / Afterwards notes above)
+
 ## `ivm storage-status`: Storage tree of every VM on the pool
 
 - [x] after the inspector's text: the `ivm info` pool rows, then per VM a bold `VM <name>`
